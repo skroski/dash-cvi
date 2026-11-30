@@ -563,15 +563,17 @@ export function useReminderMessageEvents(messageId: number | null) {
   });
 }
 
-export function useReminders({
-  appointmentPeriod,
-  customDate,
-  messagePeriod,
-}: {
-  appointmentPeriod: AppointmentPeriod;
+export interface UseRemindersOptions {
+  appointmentPeriod?: AppointmentPeriod;
   customDate?: string;
-  messagePeriod: MessagePeriod;
-}) {
+  messagePeriod?: MessagePeriod;
+}
+
+export function useReminders({
+  appointmentPeriod = 'todos',
+  customDate,
+  messagePeriod = 'hoje',
+}: UseRemindersOptions = {}) {
   const queryClient = useQueryClient();
 
   const configurationsQuery = useQuery({

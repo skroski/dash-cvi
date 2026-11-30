@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Conversation } from '@/types/chat';
 import { MessageTemplate, CustomMessageTemplateInput } from '@/types/messageTemplate';
-import { useReminders } from '@/hooks/useReminders';
+import { useReminderConfigurations } from '@/hooks/useReminders';
 import { useSatisfactionSurveys } from '@/hooks/useSatisfactionSurveys';
 import { DEFAULT_REMINDER_TEMPLATE } from '@/types/reminder';
 import { DEFAULT_SATISFACTION_TEMPLATE } from '@/types/satisfaction';
@@ -80,7 +80,7 @@ const PRESET_TEMPLATES: MessageTemplate[] = [
 ];
 
 export function useMessageTemplates() {
-  const { configurations: reminderConfigs } = useReminders();
+  const { configurations: reminderConfigs } = useReminderConfigurations();
   const { configurations: satisfactionConfigs } = useSatisfactionSurveys();
 
   // Busca modelos / respostas rápidas cadastrados no telefone via Uazapi
