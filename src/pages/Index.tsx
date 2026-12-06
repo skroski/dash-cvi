@@ -106,7 +106,11 @@ const Index = () => {
 
       if (error) {
         console.error('Login error:', error);
-        toast.error(error.message || 'Erro ao fazer login. Tente novamente.');
+        const mensagens: Record<string, string> = {
+          'Invalid login credentials': 'E-mail ou senha incorretos.',
+          'Email not confirmed': 'Confirme seu e-mail antes de entrar.',
+        };
+        toast.error(mensagens[error.message] || error.message || 'Erro ao fazer login. Tente novamente.');
       } else {
         toast.success('Login realizado com sucesso!');
         // Navigate is handled by the auth state change in AuthContext
