@@ -28,6 +28,37 @@ async function autenticar(request: Request, admin: ReturnType<typeof createClien
   return data.user;
 }
 
+// A conversa real pode estar gravada com outro session_id para o mesmo número (ex.: JID @lid).
+// Antes de pausar/retomar, procura pelo telefone do cadastro (dados_cliente.telefone) a conversa
+// existente com mensagens mais recentes; só cria uma linha nova se não houver nenhuma.
+async function resolverSessionId(admin: ReturnType<typeof createClient>, sessionId: string) {
+  const digits = sessionId.split('@')[0].replace(/\D/g, '');
+  if (digits.length < 10) return sessionId;
+
+  const candidatos = new Set<string>([sessionId]);
+  const { data: clientes } = await admin
+    .from('dados_cliente')
+    .select('sessionid, telefone')
+    .like('telefone', `%${digits.slice(-4)}%`)
+    .limit(500);
+  for (const cliente of clientes || []) {
+    const telefone = String(cliente.telefone || '').replace(/\D/g, '');
+    const mesmoNumero = telefone.length >= 10 && (telefone.endsWith(digits.slice(-10)) || digits.endsWith(telefone.slice(-10)));
+    if (mesmoNumero && cliente.sessionid) candidatos.add(String(cliente.sessionid));
+  }
+
+  const { data: conversas } = await admin
+    .from('atendimento_conversas')
+    .select('session_id, ultima_mensagem_em')
+    .in('session_id', [...candidatos]);
+  if (!conversas?.length) return sessionId;
+
+  const ordenadas = [...conversas].sort((a, b) =>
+    String(b.ultima_mensagem_em ?? '').localeCompare(String(a.ultima_mensagem_em ?? ''))
+  );
+  return String(ordenadas[0].session_id);
+}
+
 Deno.serve(async (request) => {
   if (request.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
   if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
@@ -58,7 +89,7 @@ Deno.serve(async (request) => {
     return json({ bloqueios: data || [] });
   }
 
-  const sessionId = normalizarSessionId(String(body.sessionId || ''));
+  let sessionId = normalizarSessionId(String(body.sessionId || ''));
   if (!sessionId) return json({ error: 'invalid_session' }, 400);
 
   if (body.action === 'bloquear') {
@@ -79,6 +110,12 @@ Deno.serve(async (request) => {
     });
     if (error) return json({ error: 'unblock_failed' }, 500);
     return json({ ok: true, data });
+  }
+
+  // Pausar e retomar usam a conversa real do número (não cria linha nova à toa).
+  // bloquear/desbloquear continuam pelo telefone, sem resolver.
+  if (body.action === 'pausar' || body.action === 'retomar') {
+    sessionId = await resolverSessionId(admin, sessionId);
   }
 
   if (body.action === 'retomar') {
