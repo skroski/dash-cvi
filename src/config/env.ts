@@ -7,7 +7,7 @@
 // 1. Env default fallbacks (using Vite's import.meta.env)
 export const ENV_DEFAULTS = {
   // Webhook Configuration
-  WEBHOOK_BASE_URL: import.meta.env.VITE_WEBHOOK_BASE_URL || 'https://webhook.cvi.com.br/webhook',
+  WEBHOOK_BASE_URL: import.meta.env.VITE_WEBHOOK_BASE_URL || 'https://webhook.cvi.vetbots.com.br/webhook',
 
   // Supabase Configuration
   SUPABASE_URL:
