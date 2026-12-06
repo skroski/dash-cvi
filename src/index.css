@@ -198,3 +198,47 @@ html.is-dragging-kanban * {
     opacity: 1;
   }
 }
+
+/* Fila Presencial TV: animações de chamada e barra de progresso (GPU transform/opacity) */
+@keyframes fila-chamada-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes fila-anel-pulso {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgb(var(--fila-400) / 0.45), 0 24px 60px -12px rgb(0 0 0 / 0.7);
+  }
+  50% {
+    box-shadow: 0 0 0 12px rgb(var(--fila-400) / 0), 0 24px 60px -12px rgb(var(--fila-500) / 0.35);
+  }
+}
+
+@keyframes fila-aviso-barra {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.fila-chamada-enter {
+  animation: fila-chamada-enter 380ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.fila-anel-pulso {
+  animation: fila-anel-pulso 1.8s ease-in-out infinite;
+}
+
+.fila-aviso-barra {
+  transform-origin: left center;
+  animation: fila-aviso-barra var(--fila-aviso-duracao, 12s) linear forwards;
+}

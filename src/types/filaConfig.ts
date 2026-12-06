@@ -1,17 +1,24 @@
-import type { QueuePriority } from '@/types/vetbotsModules';
+import type { QueuePriority } from '@/types/fila';
 
 export type TvLayout = 'lateral' | 'tela_cheia' | 'video_16_9';
+export type TvVideoSize = '1_3' | '1_2' | '2_3';
 
 export const TV_LAYOUT_LABEL: Record<TvLayout, string> = {
-  lateral: 'Vídeo + painel',
-  tela_cheia: 'Vídeo em tela cheia',
-  video_16_9: 'Vídeo pequeno e senha gigante',
+  tela_cheia: 'Vídeo de fundo (Padrão)',
+  lateral: 'Vídeo + painel lateral',
+  video_16_9: 'Senha gigante + vídeo',
 };
 
 export const TV_LAYOUT_DESCRICAO: Record<TvLayout, string> = {
-  lateral: 'Vídeo à esquerda; senha atual, chamadas recentes e próximos à direita.',
-  tela_cheia: 'O vídeo ocupa tudo; ao chamar alguém, o aviso grande assume a tela por alguns segundos.',
-  video_16_9: 'Vídeo pequeno no canto e a senha com contraste máximo ocupando a tela.',
+  tela_cheia: 'O vídeo ocupa a tela toda com barra inferior de chamadas e aviso flutuante translúcido.',
+  lateral: 'Vídeo à esquerda e painel de chamadas à direita (proporções 2/3, 1/2 ou 1/3).',
+  video_16_9: 'Senha gigante em destaque máximo com vídeo proporcional e listas laterais.',
+};
+
+export const TV_VIDEO_SIZE_LABEL: Record<TvVideoSize, string> = {
+  '2_3': '2/3 da tela (Padrão)',
+  '1_2': '1/2 da tela (Meio a meio)',
+  '1_3': '1/3 da tela (Menor)',
 };
 
 /** Configuração da fila (tabela fila_config), já em camelCase. */
@@ -23,6 +30,7 @@ export interface FilaConfig {
   tvSom: boolean;
   tvPrivacidade: boolean;
   tvLayout: TvLayout;
+  tvVideoSize: TvVideoSize;
   tvVideoMudo: boolean;
   tvAvisoSegundos: number;
   /** Mostra o primeiro nome do tutor na TV pública (padrão: não). */
@@ -53,7 +61,8 @@ export const FILA_CONFIG_PADRAO: FilaConfig = {
   logoPath: null,
   tvSom: true,
   tvPrivacidade: false,
-  tvLayout: 'lateral',
+  tvLayout: 'tela_cheia',
+  tvVideoSize: '2_3',
   tvVideoMudo: true,
   tvAvisoSegundos: 12,
   tvMostrarTutor: false,
@@ -115,6 +124,7 @@ export interface TvPainel {
     tv_som: boolean;
     tv_privacidade: boolean;
     tv_layout: TvLayout;
+    tv_video_size?: TvVideoSize;
     tv_video_mudo: boolean;
     tv_aviso_segundos: number;
   };

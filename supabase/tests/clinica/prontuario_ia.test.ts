@@ -15,7 +15,10 @@ import {
   buildMedicalFilePath,
   transitionProntuarioIaState,
   createProntuarioIaController,
+  extractGoogleDriveId,
+  isGoogleDriveStorageUrl,
   MEDICAL_FILES_SIGNED_TTL,
+  PRONTUARIO_IA_MAX_AUDIO_BYTES,
   DEFAULT_PRONTUARIO_IA_SYSTEM_PROMPT,
   type ProntuarioIaPorts,
   type DraftRow,
@@ -25,7 +28,12 @@ import {
 } from '../../../src/lib/prontuarioIaCore.ts';
 
 const aqui = path.dirname(fileURLToPath(import.meta.url));
-const raiz = path.resolve(aqui, '../../..');
+const raiz = fs.existsSync(path.resolve(aqui, '../front/src'))
+  ? path.resolve(aqui, '../front')
+  : path.resolve(aqui, '../../..');
+const raizEdge = fs.existsSync(path.resolve(aqui, '../edge'))
+  ? path.resolve(aqui, '../edge')
+  : path.resolve(aqui, '../../functions');
 
 // ─── T1 a T5: Coerção estrita ("Não inventar" — Seção 5.1 e Seção 11) ────────
 
@@ -368,7 +376,11 @@ test('T11 e G-01 / G-02 / G-12: Nenhum console.log de audioUrl/request no códig
     'src/lib/prontuarioIaCore.ts',
     'src/services/prontuarioIaAdapters.ts',
     'src/hooks/useProntuarioIa.ts',
+    'src/components/prontuario-ia/PacienteBusca.tsx',
     'src/components/prontuario-ia/ProntuarioIaPanel.tsx',
+    'src/components/prontuario-ia/ProntuarioVisualizacaoDialog.tsx',
+    'src/components/prontuario-ia/TodosProntuariosTab.tsx',
+    'src/components/prontuario-ia/BularioProntuarioDialog.tsx',
     'src/pages/ProntuarioIaPage.tsx',
   ];
 
@@ -384,6 +396,18 @@ test('T11 e G-01 / G-02 / G-12: Nenhum console.log de audioUrl/request no códig
       false,
       `Arquivo ${rel} não pode conter URL de webhook padrão fixa no código (G-02)`
     );
+  }
+
+  for (const edgeFn of ['prontuario-ia-webhook/index.ts', 'prontuario-google-drive/index.ts']) {
+    const edgePath = path.join(raizEdge, edgeFn);
+    if (fs.existsSync(edgePath)) {
+      const edgeContent = fs.readFileSync(edgePath, 'utf8');
+      assert.equal(
+        /console\.(log|info|debug)\s*\(/.test(edgeContent),
+        false,
+        `Edge Function ${edgeFn} não pode conter console.log em produção (G-01)`
+      );
+    }
   }
 
   // G-02: Sem webhook configurado -> falha explicitamente
@@ -470,4 +494,227 @@ test('calcularHashSha256Prontuario é determinístico independente da ordem das 
 
   assert.equal(h1.length, 64);
   assert.equal(h1, h2);
+});
+
+test('T13: extractGoogleDriveId e isGoogleDriveStorageUrl validam links/IDs do Google Drive e rejeitam injeção', () => {
+  assert.equal(
+    extractGoogleDriveId('https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz12345'),
+    '1AbCdEfGhIjKlMnOpQrStUvWxYz12345'
+  );
+  assert.equal(
+    extractGoogleDriveId('https://drive.google.com/file/d/1ZyXwVuTsRqPoNmLkJiHgFeDcBa98765/view?usp=sharing'),
+    '1ZyXwVuTsRqPoNmLkJiHgFeDcBa98765'
+  );
+  assert.equal(
+    extractGoogleDriveId('1AbCdEfGhIjKlMnOpQrStUvWxYz12345'),
+    '1AbCdEfGhIjKlMnOpQrStUvWxYz12345'
+  );
+  assert.equal(extractGoogleDriveId('../etc/passwd'), null);
+  assert.equal(extractGoogleDriveId("id_invalido' or name='x"), null);
+  assert.equal(extractGoogleDriveId('curto'), null);
+
+  assert.equal(isGoogleDriveStorageUrl('gdrive://1AbCdEfGhIjKlMnOpQrStUvWxYz12345'), true);
+  assert.equal(isGoogleDriveStorageUrl('pet-1/rec-1/consulta.webm'), false);
+  assert.equal(isGoogleDriveStorageUrl('gdrive://../escape'), false);
+});
+
+test('T14: Integração Google Drive dispara syncRecord no confirm e uploadManualAttachment sem reverter commit médico em falha externa', async () => {
+  const syncedRecords: string[] = [];
+  const mock = criarPortasMock({
+    settings: {
+      getWebhookUrl: () => 'prontuario-ia-webhook',
+      getSystemPrompt: () => DEFAULT_PRONTUARIO_IA_SYSTEM_PROMPT,
+      getVeterinario: () => ({ nome: 'Dr. Bruno', crmv: 'CRMV-PR 2222' }),
+      getDriveMode: () => 'drive_only',
+    },
+    driveArchiver: {
+      syncRecord: async (recordId) => {
+        syncedRecords.push(recordId);
+        return {
+          ok: true,
+          driveMode: 'drive_only',
+          syncedCount: 2,
+          driveFolderId: 'folder_1234567890',
+          driveFolderUrl: 'https://drive.google.com/drive/folders/folder_1234567890',
+        };
+      },
+    },
+  });
+
+  const ctrl = createProntuarioIaController(mock.ports);
+  await ctrl.processAudio('pet-1', new Blob(['audio']), 'consulta.webm');
+  const draftId = mock.requests[0].req.draftId;
+  mock.emitDraftUpdate({
+    id: draftId,
+    pet_id: 'pet-1',
+    prontuario_id: 'rec-001',
+    audio_anexo_id: mock.requests[0].req.audioAnexoId,
+    status: 'ready',
+    transcript: 'Paciente estável.',
+    payload: { diagnostico: { diagnostico_definitivo: 'Checkup normal' } },
+  });
+
+  await ctrl.confirm('pet-1', 'rec-001', {
+    transcript: 'Paciente estável.',
+    diagnostico: { diagnostico_definitivo: 'Checkup normal' },
+  });
+
+  assert.equal(ctrl.getState().kind, 'committed');
+  assert.deepEqual(syncedRecords, ['rec-001']);
+
+  await ctrl.uploadManualAttachment('pet-1', 'rec-001', new Blob(['pdf']), 'exame.pdf');
+  assert.deepEqual(syncedRecords, ['rec-001', 'rec-001']);
+
+  // Testa resiliência: se o Google Drive oscilar, o prontuário confirmado no banco continua committed
+  const mockComFalhaDrive = criarPortasMock({
+    settings: {
+      getWebhookUrl: () => 'prontuario-ia-webhook',
+      getSystemPrompt: () => DEFAULT_PRONTUARIO_IA_SYSTEM_PROMPT,
+      getVeterinario: () => ({ nome: 'Dr. Bruno', crmv: 'CRMV-PR 2222' }),
+      getDriveMode: () => 'mirror',
+    },
+    driveArchiver: {
+      syncRecord: async () => {
+        throw new Error('Google Drive temporariamente indisponível');
+      },
+    },
+  });
+
+  const ctrl2 = createProntuarioIaController(mockComFalhaDrive.ports);
+  await ctrl2.processAudio('pet-1', new Blob(['audio']), 'c2.webm');
+  const d2 = mockComFalhaDrive.requests[0].req.draftId;
+  mockComFalhaDrive.emitDraftUpdate({
+    id: d2,
+    pet_id: 'pet-1',
+    prontuario_id: 'rec-001',
+    audio_anexo_id: mockComFalhaDrive.requests[0].req.audioAnexoId,
+    status: 'ready',
+    transcript: 'Otite.',
+    payload: { diagnostico: { diagnostico_definitivo: 'Otite canina' } },
+  });
+  await ctrl2.confirm('pet-1', 'rec-001', {
+    transcript: 'Otite.',
+    diagnostico: { diagnostico_definitivo: 'Otite canina' },
+  });
+  assert.equal(ctrl2.getState().kind, 'committed');
+
+  ctrl.dispose();
+  ctrl2.dispose();
+});
+
+test('T15: retryLastAudio e reprocessAudioAnexo reutilizam o áudio já salvo sem duplicar upload nem anexos', async () => {
+  let uploadCount = 0;
+  const mock = criarPortasMock({
+    storage: {
+      upload: async () => {
+        uploadCount += 1;
+      },
+      signedUrl: async (p, ttl) => `https://signed.local/${p}?ttl=${ttl}`,
+    },
+  });
+  const ctrl = createProntuarioIaController(mock.ports);
+
+  await ctrl.processAudio('pet-1', new Blob(['audio-bytes'], { type: 'audio/webm' }), 'consulta.webm');
+  assert.equal(uploadCount, 1);
+  assert.equal(mock.anexos.length, 1);
+  assert.equal(mock.requests.length, 1);
+  assert.ok(mock.requests[0].req.audioPath);
+
+  mock.emitDraftUpdate({
+    id: 'draft-001',
+    pet_id: 'pet-1',
+    prontuario_id: 'rec-001',
+    audio_anexo_id: mock.anexos[0].id,
+    audio_path: mock.anexos[0].url,
+    status: 'error',
+    error_message: 'Timeout anterior.',
+  });
+
+  // Retry reutiliza o anexo existente (0 uploads extras, 0 anexos duplicados)
+  await ctrl.retryLastAudio();
+  assert.equal(uploadCount, 1);
+  assert.equal(mock.anexos.length, 1);
+  assert.equal(mock.requests.length, 2);
+  assert.equal(mock.requests[1].req.audioAnexoId, mock.anexos[0].id);
+  assert.equal(mock.requests[1].req.audioPath, mock.anexos[0].url);
+
+  // Reprocessamento explícito de um anexo salvo em sessão anterior
+  await ctrl.reprocessAudioAnexo('pet-1', 'rec-001', mock.anexos[0]);
+  assert.equal(uploadCount, 1);
+  assert.equal(mock.anexos.length, 1);
+  assert.equal(mock.requests.length, 3);
+
+  ctrl.dispose();
+});
+
+test('T16: loadExistingDraft recupera rascunhos ready, pending e error salvos no banco', () => {
+  const mock = criarPortasMock();
+  const ctrl = createProntuarioIaController(mock.ports);
+
+  ctrl.loadExistingDraft({
+    id: 'draft-ready-1',
+    pet_id: 'pet-1',
+    prontuario_id: 'rec-001',
+    audio_anexo_id: 'anexo-1',
+    audio_path: 'pet-1/rec-001/a.webm',
+    status: 'ready',
+    transcript: 'Paciente com febre de 39.8 graus.',
+    payload: { exame_fisico: { temperatura: 39.8 } },
+  });
+
+  const stReady = ctrl.getState();
+  assert.equal(stReady.kind, 'ready');
+  if (stReady.kind === 'ready') {
+    assert.equal(stReady.draftId, 'draft-ready-1');
+    assert.equal(stReady.draft.exame_fisico?.temperatura, 39.8);
+    assert.equal(stReady.draft.transcript, 'Paciente com febre de 39.8 graus.');
+  }
+  assert.equal(ctrl.canRetry(), true);
+
+  ctrl.loadExistingDraft({
+    id: 'draft-err-1',
+    pet_id: 'pet-1',
+    prontuario_id: 'rec-001',
+    audio_anexo_id: 'anexo-2',
+    audio_path: 'pet-1/rec-001/b.webm',
+    status: 'error',
+    error_message: 'Falha temporária na transcrição.',
+  });
+  const stErr = ctrl.getState();
+  assert.equal(stErr.kind, 'error');
+  if (stErr.kind === 'error') {
+    assert.equal(stErr.message, 'Falha temporária na transcrição.');
+  }
+
+  ctrl.dispose();
+});
+
+test('T17: Áudio acima de 25 MB falha antes do upload e Edge Function usa waitUntil e timeout adequado', async () => {
+  let uploadCalled = false;
+  const mock = criarPortasMock({
+    storage: {
+      upload: async () => {
+        uploadCalled = true;
+      },
+      signedUrl: async (p) => `https://signed.local/${p}`,
+    },
+  });
+  const ctrl = createProntuarioIaController(mock.ports);
+
+  const fakeOversizedBlob = { size: PRONTUARIO_IA_MAX_AUDIO_BYTES + 1024, type: 'audio/webm' } as Blob;
+  await ctrl.processAudio('pet-1', fakeOversizedBlob, 'consulta_gigante.webm');
+
+  assert.equal(uploadCalled, false);
+  const st = ctrl.getState();
+  assert.equal(st.kind, 'error');
+  if (st.kind === 'error') {
+    assert.match(st.message, /25 MB/);
+  }
+  ctrl.dispose();
+
+  const edgePath = path.join(raizEdge, 'prontuario-ia-webhook/index.ts');
+  const edgeContent = fs.readFileSync(edgePath, 'utf8');
+  assert.match(edgeContent, /waitUntil/);
+  assert.match(edgeContent, /TRANSCRIPTION_TIMEOUT_MS\s*=\s*240_000/);
+  assert.match(edgeContent, /MAX_AUDIO_BYTES\s*=\s*25 \* 1024 \* 1024/);
 });

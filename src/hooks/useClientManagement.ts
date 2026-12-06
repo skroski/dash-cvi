@@ -4,6 +4,8 @@ import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
 import { sendText } from '@/services/uazapi';
 import { fetchAllRows } from '@/lib/fetchAllRows';
+import { criarPet, prepararExclusaoDoTutor } from '@/services/pets';
+import { formularioPetVazio, nomesDePets } from '@/lib/pets';
 
 export type SortField = 'name' | 'email' | 'phone' | 'petName' | 'status' | 'lastContact';
 export type SortDirection = 'asc' | 'desc';
@@ -199,12 +201,12 @@ export const useClientManagement = () => {
 
       // 3. Filtro de Porte do Pet
       if (petSizeFilter !== 'All') {
-        query = query.ilike('porte_pet', petSizeFilter);
+        query = query.ilike('porte_pet', `%${petSizeFilter}%`);
       }
 
       // 4. Filtro de Raça do Pet
       if (petBreedFilter !== 'All') {
-        query = query.eq('raca_pet', petBreedFilter);
+        query = query.ilike('raca_pet', `%${petBreedFilter}%`);
       }
 
       // 5. Filtro de Pendências (com/sem pendências abertas)
@@ -306,10 +308,10 @@ export const useClientManagement = () => {
           fallbackQuery = fallbackQuery.or('nome_pet.is.null,nome_pet.eq.');
         }
         if (petSizeFilter !== 'All') {
-          fallbackQuery = fallbackQuery.ilike('porte_pet', petSizeFilter);
+          fallbackQuery = fallbackQuery.ilike('porte_pet', `%${petSizeFilter}%`);
         }
         if (petBreedFilter !== 'All') {
-          fallbackQuery = fallbackQuery.eq('raca_pet', petBreedFilter);
+          fallbackQuery = fallbackQuery.ilike('raca_pet', `%${petBreedFilter}%`);
         }
 
         const safeSortCol = dbSortCol === 'status' ? 'created_at' : dbSortCol;
@@ -392,9 +394,6 @@ export const useClientManagement = () => {
             nome: newContact.name,
             email: newContact.email,
             telefone: newContact.phone,
-            nome_pet: newContact.petName,
-            porte_pet: newContact.petSize,
-            raca_pet: newContact.petBreed,
             cpf_cnpj: newContact.cpfCnpj,
             asaas_customer_id: newContact.asaasCustomerId,
             payments: newContact.payments || null,
@@ -406,6 +405,24 @@ export const useClientManagement = () => {
       if (error) throw error;
 
       if (data && data.length > 0) {
+        // Os pets ficam em public.pets; o resumo no tutor é mantido pelo banco.
+        const nomesPets = nomesDePets(newContact.petName);
+        const falhas: string[] = [];
+        for (const [i, nome] of nomesPets.entries()) {
+          try {
+            await criarPet(data[0].id, {
+              ...formularioPetVazio(),
+              nome,
+              raca: i === 0 ? newContact.petBreed || '' : '',
+              porte: i === 0 ? newContact.petSize || '' : '',
+            });
+          } catch {
+            falhas.push(nome);
+          }
+        }
+        if (falhas.length) {
+          toast.warning("Cliente criado, mas alguns pets não foram salvos", { description: `Cadastre na ficha do cliente: ${falhas.join(', ')}.` });
+        }
         fetchClients();
         fetchUniqueBreeds();
 
@@ -444,9 +461,6 @@ export const useClientManagement = () => {
           nome: newContact.name,
           email: newContact.email,
           telefone: newContact.phone,
-          nome_pet: newContact.petName,
-          porte_pet: newContact.petSize,
-          raca_pet: newContact.petBreed,
           cpf_cnpj: newContact.cpfCnpj,
           asaas_customer_id: newContact.asaasCustomerId,
           payments: newContact.payments,
@@ -518,6 +532,11 @@ export const useClientManagement = () => {
     if (!selectedContact) return;
 
     try {
+      // Pets sem histórico saem junto; os com prontuário ficam, sem tutor.
+      const { preservados } = await prepararExclusaoDoTutor(parseInt(selectedContact.id));
+      if (preservados > 0) {
+        toast.info("Pets com histórico preservados", { description: `${preservados} pet(s) com prontuário continuam no histórico clínico, sem tutor.` });
+      }
       const { error } = await supabase
         .from('dados_cliente')
         .delete()
@@ -664,6 +683,7 @@ export const useClientManagement = () => {
     handleAddContact,
     handleEditContact,
     handleDeleteContact,
+    recarregarClientes: () => { fetchClients(); fetchUniqueBreeds(); },
     openEditModal,
     handleToggleStatus,
     handleMessageClick,

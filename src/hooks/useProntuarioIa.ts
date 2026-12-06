@@ -74,7 +74,21 @@ export function useAnexos(
   );
 
   useEffect(() => {
-    cacheRef.current.clear();
+    const cache = cacheRef.current;
+    for (const item of cache.values()) {
+      if (item.url.startsWith('blob:') && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(item.url);
+      }
+    }
+    cache.clear();
+    return () => {
+      for (const item of cache.values()) {
+        if (item.url.startsWith('blob:') && typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(item.url);
+        }
+      }
+      cache.clear();
+    };
   }, [recordId]);
 
   const getSignedUrl = useCallback(
@@ -86,6 +100,9 @@ export function useAnexos(
       const cached = cacheRef.current.get(pathOrUrl);
       if (cached && cached.expiresAt > now) {
         return cached.url;
+      }
+      if (cached?.url.startsWith('blob:') && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(cached.url);
       }
       const signed = await defaultStorage.signedUrl(pathOrUrl, MEDICAL_FILES_SIGNED_TTL);
       // Cache curto de 10 min (menor que o TTL de 15 min)
@@ -134,6 +151,7 @@ export function useProntuarioIa(petId: string | null, options?: UseProntuarioIaO
   const [state, setState] = useState<ProntuarioIaState>(() => controllerRef.current!.getState());
   const [isRecording, setIsRecording] = useState(false);
   const [recordingDuration, setRecordingDuration] = useState(0);
+  const [recordingSizeBytes, setRecordingSizeBytes] = useState(0);
   const [recordingError, setRecordingError] = useState<string | null>(null);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -205,19 +223,31 @@ export function useProntuarioIa(petId: string | null, options?: UseProntuarioIaO
       mediaStreamRef.current = stream;
       mimeInfoRef.current = getSupportedMimeType();
 
-      const recorder = new MediaRecorder(stream, {
-        mimeType: mimeInfoRef.current.mimeType,
-      });
+      // 32 kbps Opus mono garante excelente clareza de voz para o Whisper ocupando ~14 MB/hora
+      // (4x menor que o padrão do navegador, evitando atingir o limite de 25 MB em consultas longas).
+      let recorder: MediaRecorder;
+      try {
+        recorder = new MediaRecorder(stream, {
+          mimeType: mimeInfoRef.current.mimeType,
+          audioBitsPerSecond: 32000,
+        });
+      } catch {
+        recorder = new MediaRecorder(stream, {
+          mimeType: mimeInfoRef.current.mimeType,
+        });
+      }
       mediaRecorderRef.current = recorder;
       audioChunksRef.current = [];
+      setRecordingSizeBytes(0);
 
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
           audioChunksRef.current.push(ev.data);
+          setRecordingSizeBytes((prev) => prev + ev.data.size);
         }
       };
 
-      recorder.start();
+      recorder.start(1000);
       setIsRecording(true);
       setRecordingDuration(0);
       stopRecordingTimer();
@@ -255,8 +285,13 @@ export function useProntuarioIa(petId: string | null, options?: UseProntuarioIaO
       recorder.stop();
     });
 
-    await controllerRef.current?.processAudio(petId, audioFile, audioFile.name);
-  }, [isRecording, petId, stopRecordingTimer, teardownMediaStream]);
+    await controllerRef.current?.processAudio(
+      petId,
+      audioFile,
+      audioFile.name,
+      options?.recordId ?? null
+    );
+  }, [isRecording, petId, options?.recordId, stopRecordingTimer, teardownMediaStream]);
 
   const cancelRecording = useCallback(() => {
     const recorder = mediaRecorderRef.current;
@@ -269,16 +304,36 @@ export function useProntuarioIa(petId: string | null, options?: UseProntuarioIaO
     stopRecordingTimer();
     setIsRecording(false);
     setRecordingDuration(0);
+    setRecordingSizeBytes(0);
   }, [isRecording, stopRecordingTimer, teardownMediaStream]);
 
   const processAudioFile = useCallback(
     async (file: File) => {
       if (!petId) return;
       setRecordingError(null);
-      await controllerRef.current?.processAudio(petId, file, file.name);
+      await controllerRef.current?.processAudio(petId, file, file.name, options?.recordId ?? null);
     },
-    [petId]
+    [petId, options?.recordId]
   );
+
+  const reprocessAnexo = useCallback(
+    async (anexo: ProntuarioAnexo, explicitRecordId?: string | null) => {
+      if (!petId) return;
+      const rid = explicitRecordId || options?.recordId || controllerRef.current?.getRecordId();
+      if (!rid) {
+        setRecordingError('Selecione uma consulta antes de reprocessar o áudio.');
+        return;
+      }
+      setRecordingError(null);
+      await controllerRef.current?.reprocessAudioAnexo(petId, rid, anexo);
+    },
+    [petId, options?.recordId]
+  );
+
+  const openExistingDraft = useCallback((row: DraftRow) => {
+    setRecordingError(null);
+    controllerRef.current?.loadExistingDraft(row);
+  }, []);
 
   const confirm = useCallback(
     async (edited: ProntuarioIaResult, explicitRecordId?: string | null) => {
@@ -330,13 +385,16 @@ export function useProntuarioIa(petId: string | null, options?: UseProntuarioIaO
     state,
     isRecording,
     recordingDuration,
+    recordingSizeBytes,
     recordingError,
     recordId: options?.recordId || controllerRef.current?.getRecordId() || null,
-    hasRetryAudio: Boolean(controllerRef.current?.getLastAudio()),
+    hasRetryAudio: Boolean(controllerRef.current?.canRetry()),
     startRecording,
     stopRecording,
     cancelRecording,
     processAudioFile,
+    reprocessAnexo,
+    openExistingDraft,
     confirm,
     discard,
     retry,

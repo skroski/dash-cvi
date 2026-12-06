@@ -447,7 +447,7 @@ async function dadosDoCliente(admin: SupabaseClient, contexto: ContextoCliente):
   }
   return {
     nome: contexto.nomeCliente || cadastro.nome || null,
-    nomePet: contexto.nomePet || cadastro.nome_pet || null,
+    nomePet: contexto.nomePet || (nomesDePets(cadastro.nome_pet).length === 1 ? cadastro.nome_pet : null) || null,
     email: contexto.email || cadastro.email || null,
     telefone: contexto.telefone || contexto.sessionId?.split('@')[0] || null,
     observacao: contexto.observacao || null,

@@ -76,6 +76,7 @@ const ClientsDashboard = () => {
     handleAddContact,
     handleEditContact,
     handleDeleteContact,
+    recarregarClientes,
     openEditModal,
     handleToggleStatus,
     handleMessageClick,
@@ -327,6 +328,7 @@ const ClientsDashboard = () => {
         isDeleteDialogOpen={isDeleteDialogOpen}
         setIsDeleteDialogOpen={setIsDeleteDialogOpen}
         handleDeleteContact={handleDeleteContact}
+        onPetsAlterados={recarregarClientes}
         isMessageDialogOpen={isMessageDialogOpen}
         setIsMessageDialogOpen={setIsMessageDialogOpen}
         messageText={messageText}

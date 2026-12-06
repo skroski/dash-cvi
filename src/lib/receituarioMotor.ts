@@ -873,24 +873,108 @@ export function formatarFracaoComprimido(razao: number): { rotulo: string; erroR
   return { rotulo: melhor.texto, erroRelativo: menorErro };
 }
 
-/** Busca uma regra do bulário por slug ou por correspondência de princípio ativo / nome comercial. */
+const PREFIXOS_SAL_GENERICOS = new Set([
+  'cloridrato',
+  'sulfato',
+  'maleato',
+  'fosfato',
+  'hiclato',
+  'dipropionato',
+  'succinato',
+  'acetato',
+  'tartarato',
+  'besilato',
+  'brometo',
+  'citrato',
+  'acido',
+  'solucao',
+  'pomada',
+  'creme',
+  'gel',
+  'xarope',
+  'suspensao',
+  'comprimido',
+  'capsula',
+]);
+
+function normalizarTextoBuscaBulario(texto: string): string {
+  return texto
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+/**
+ * Saneia inconsistências herdadas de importações antigas do bulário:
+ * quando uma espécie aparece simultaneamente em `especies_permitidas` e `especies_contraindicadas`
+ * sem `motivo_contraindicacao_especie`, a contraindicação é espúria (bug antigo do parser CSV)
+ * e deve ser removida, preservando integralmente bloqueios reais.
+ */
+export function sanearRegraBulario(regra: RegraBulario): RegraBulario {
+  const permitidas = Array.isArray(regra.especies_permitidas) ? regra.especies_permitidas : ['canina', 'felina'];
+  const contraindicadas = Array.isArray(regra.especies_contraindicadas) ? regra.especies_contraindicadas : [];
+  const temMotivo = Boolean(regra.motivo_contraindicacao_especie && regra.motivo_contraindicacao_especie.trim());
+
+  if (contraindicadas.length === 0 || temMotivo) {
+    return regra;
+  }
+
+  const contraindicadasSaneadas = contraindicadas.filter((esp) => !permitidas.includes(esp));
+  if (contraindicadasSaneadas.length === contraindicadas.length) {
+    return regra;
+  }
+
+  return {
+    ...regra,
+    especies_contraindicadas: contraindicadasSaneadas,
+  };
+}
+
+/** Busca uma regra do bulário por slug ou por correspondência precisa de princípio ativo / nome comercial. */
 export function localizarRegraBulario(
   identificador: string,
   bulario: RegraBulario[] = BULARIO_PADRAO
 ): RegraBulario | undefined {
-  const limpo = identificador.toLowerCase().trim();
+  const limpo = normalizarTextoBuscaBulario(identificador);
   if (!limpo) return undefined;
 
-  return (
-    bulario.find((b) => b.slug === limpo) ||
-    bulario.find(
-      (b) =>
-        b.principio_ativo.toLowerCase().includes(limpo) ||
-        limpo.includes(b.principio_ativo.toLowerCase().split(' ')[0]) ||
-        b.nome_comercial_sugerido.toLowerCase().includes(limpo) ||
-        b.palavras_chave.some((p) => p.toLowerCase() === limpo)
-    )
+  const porSlug = bulario.find((b) => normalizarTextoBuscaBulario(b.slug) === limpo);
+  if (porSlug) return sanearRegraBulario(porSlug);
+
+  const porExato = bulario.find(
+    (b) =>
+      normalizarTextoBuscaBulario(b.principio_ativo) === limpo ||
+      normalizarTextoBuscaBulario(b.nome_comercial_sugerido) === limpo
   );
+  if (porExato) return sanearRegraBulario(porExato);
+
+  const porPrincipio = bulario.find((b) => {
+    const p = normalizarTextoBuscaBulario(b.principio_ativo);
+    return p.length >= 4 && (p.includes(limpo) || limpo.includes(p));
+  });
+  if (porPrincipio) return sanearRegraBulario(porPrincipio);
+
+  const porComercialOuTag = bulario.find((b) => {
+    const c = normalizarTextoBuscaBulario(b.nome_comercial_sugerido);
+    return (
+      (c.length >= 4 && (c.includes(limpo) || limpo.includes(c))) ||
+      b.palavras_chave.some((p) => normalizarTextoBuscaBulario(p) === limpo)
+    );
+  });
+  if (porComercialOuTag) return sanearRegraBulario(porComercialOuTag);
+
+  const porPalavraSignificativa = bulario.find((b) => {
+    const palavras = normalizarTextoBuscaBulario(b.principio_ativo)
+      .split(/[\s+/()-]+/)
+      .filter((w) => w.length >= 4 && !PREFIXOS_SAL_GENERICOS.has(w));
+    const primeira = palavras[0];
+    if (!primeira) return false;
+    const regex = new RegExp(`\\b${primeira.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+    return regex.test(limpo);
+  });
+
+  return porPalavraSignificativa ? sanearRegraBulario(porPalavraSignificativa) : undefined;
 }
 
 /**

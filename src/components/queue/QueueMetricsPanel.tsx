@@ -1,5 +1,5 @@
 import QueueMetricsTab from '@/components/queue/QueueMetricsTab';
-import { useQueue } from '@/hooks/useVetbotsModules';
+import { useQueue } from '@/hooks/useFila';
 
 /**
  * Métricas da fila presencial (TME, TMA, volume por serviço e sala, ausências) para a aba "Fila presencial"

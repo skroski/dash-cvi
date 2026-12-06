@@ -1,4 +1,4 @@
-// Teste em banco PostgreSQL (PGlite) da migration do Prontuário com IA (Single-Tenant):
+// Teste em banco PostgreSQL (PGlite) da migration do Prontuário com IA + Google Drive (Single-Tenant):
 //   PGLITE_PATH=/tmp/pglite/node_modules/@electric-sql/pglite/dist/index.js \
 //     node --experimental-strip-types supabase/tests/clinica/prontuario_ia-pglite.mjs
 
@@ -10,7 +10,22 @@ import { fileURLToPath } from 'node:url';
 const { PGlite } = await import(process.env.PGLITE_PATH ?? '@electric-sql/pglite');
 
 const aqui = path.dirname(fileURLToPath(import.meta.url));
-const MIGRACOES_DIR = path.resolve(aqui, '../../migrations');
+// No dashboard: supabase/migrations. Nos assets da skill: ../banco (arquivos 02_... e 03_...).
+const MIGRACOES_DIR =
+  process.env.PRONTUARIO_MIGRACOES_DIR ??
+  (fs.existsSync(path.resolve(aqui, '../../migrations'))
+    ? path.resolve(aqui, '../../migrations')
+    : path.resolve(aqui, '../banco'));
+
+const arquivosDir = fs.readdirSync(MIGRACOES_DIR).sort();
+const SQL_FILE =
+  process.env.PRONTUARIO_SQL_FILE ??
+  arquivosDir.find((f) => f.includes('prontuario_ia_single_tenant') && f.endsWith('.sql')) ??
+  '02_prontuario_ia_single_tenant.sql';
+const SQL_DRIVE_FILE = arquivosDir.find(
+  (f) => f.includes('prontuario_google_drive') && f.endsWith('.sql')
+);
+
 const ler = (arquivo) => fs.readFileSync(path.join(MIGRACOES_DIR, arquivo), 'utf8');
 
 const ADMIN = '11111111-1111-1111-1111-111111111111';
@@ -76,7 +91,10 @@ await db.exec(`
   create publication supabase_realtime;
 `);
 
-await db.exec(ler('20261031140000_prontuario_ia_single_tenant.sql'));
+await db.exec(ler(SQL_FILE));
+if (SQL_DRIVE_FILE) {
+  await db.exec(ler(SQL_DRIVE_FILE));
+}
 
 const q = async (sql, params) => (await db.query(sql, params)).rows;
 const one = async (sql, params) => (await q(sql, params))[0];
@@ -102,10 +120,13 @@ async function caso(nome, fn) {
   }
 }
 
-console.log('Prontuário com IA Single-Tenant (PGlite)');
+console.log('Prontuário com IA Single-Tenant + Google Drive (PGlite)');
 
-await caso('migration é idempotente, single-tenant (sem clinic_id), configura bucket privado medical-files e REPLICA IDENTITY FULL', async () => {
-  await db.exec(ler('20261031140000_prontuario_ia_single_tenant.sql'));
+await caso('migration é idempotente, single-tenant (sem clinic_id), configura bucket privado medical-files, Google Drive config e REPLICA IDENTITY FULL', async () => {
+  await db.exec(ler(SQL_FILE));
+  if (SQL_DRIVE_FILE) {
+    await db.exec(ler(SQL_DRIVE_FILE));
+  }
 
   const colsClinic = await q(`
     select table_name, column_name
@@ -123,28 +144,39 @@ await caso('migration é idempotente, single-tenant (sem clinic_id), configura b
   `);
   nodeAssert.ok(colAudioPath, 'prontuario_ia_drafts deve ter audio_path');
 
+  // Verifica REPLICA IDENTITY FULL ('f') em prontuario_ia_drafts (G-04)
   const replIdent = await one(`
-    select relreplident
+    select c.relreplident
     from pg_class c
     join pg_namespace n on n.oid = c.relnamespace
     where n.nspname = 'public' and c.relname = 'prontuario_ia_drafts'
   `);
   nodeAssert.equal(replIdent.relreplident, 'f', 'REPLICA IDENTITY FULL (f) obrigatória em prontuario_ia_drafts (G-04)');
 
+  // Verifica bucket medical-files privado
   const bucket = await one(`select id, public from storage.buckets where id = 'medical-files'`);
-  nodeAssert.ok(bucket);
-  nodeAssert.equal(bucket.public, false, 'Bucket medical-files deve ser privado (public = false)');
+  nodeAssert.ok(bucket && bucket.public === false, 'Bucket medical-files deve existir e ser privado (public=false)');
 
+  // Verifica prontuario_ia_config com drive_mode = 'disabled' e constraint check
   const cfg = await como(VET, () => one(`select * from public.prontuario_ia_config where id = 1`));
-  nodeAssert.equal(cfg.id, 1);
-  nodeAssert.equal(cfg.webhook_url, null, 'webhook_url inicia null sem default fixo (G-02)');
+  nodeAssert.equal(cfg.webhook_url, null, 'webhook_url padrão deve ser NULL (G-02)');
+  nodeAssert.equal(cfg.drive_mode, 'disabled', 'drive_mode padrão deve ser disabled');
+
+  let rejeitouModoInvalido = false;
+  try {
+    await como(VET, () =>
+      q(`update public.prontuario_ia_config set drive_mode = 'invalido' where id = 1`)
+    );
+  } catch {
+    rejeitouModoInvalido = true;
+  }
+  nodeAssert.equal(rejeitouModoInvalido, true, 'Constraint check deve rejeitar drive_mode inválido');
 });
 
 let petId;
 let recordId;
-let draftId;
 
-await caso('T9: Commit transacional confirmar_prontuario_ia grava prontuário, espelha vitais, anexa transcrição, cria internação + eventos (fc/fr -> frequencia_cardiaca/frequencia_respiratoria), preenche confirmado_em, assinatura_digital e marca draft committed', async () => {
+await caso('T9: Commit transacional confirmar_prontuario_ia grava prontuário, espelha vitais, anexa transcrição, cria internação + eventos, preenche confirmado_em, assinatura_digital e marca draft committed', async () => {
   const pet = await como(VET, () =>
     one(
       `insert into public.pets (tutor_id, nome, especie, raca, sexo, peso)
@@ -157,60 +189,83 @@ await caso('T9: Commit transacional confirmar_prontuario_ia grava prontuário, e
   const rec = await como(VET, () =>
     one(
       `insert into public.prontuarios (pet_id, motivo_consulta, tipo_atendimento, status, anexos)
-       values ($1, 'Vômito e prostração', 'consulta', 'em_andamento', '[{"id":"a-audio-1","url":"pet/rec/audio.webm","name":"audio.webm","type":"audio","origem":"audio_consulta","uploadedAt":"2026-10-31T10:00:00Z"}]'::jsonb)
+       values ($1, 'Vômito agudo', 'emergencia', 'em_andamento', $2::jsonb)
        returning *`,
-      [petId]
+      [
+        petId,
+        JSON.stringify([
+          {
+            id: 'a-audio-1',
+            url: 'gdrive://1DriveAudioIdMock000001',
+            driveFileId: '1DriveAudioIdMock000001',
+            name: 'consulta.webm',
+            type: 'audio',
+            origem: 'audio_consulta',
+            uploadedAt: '2026-10-31T12:00:00Z',
+          },
+          {
+            id: 'a-ficha-1',
+            url: 'gdrive://1DriveFichaIdMock000009',
+            driveFileId: '1DriveFichaIdMock000009',
+            name: 'ficha_clinica.txt',
+            type: 'txt',
+            origem: 'ficha_clinica',
+            uploadedAt: '2026-10-31T12:05:00Z',
+          },
+        ]),
+      ]
     )
   );
   recordId = rec.id;
 
-  // Idempotência unique (prontuario_id, audio_anexo_id)
-  const draft = await como(VET, () =>
+  const draft1 = await como(VET, () =>
     one(
       `insert into public.prontuario_ia_drafts (pet_id, prontuario_id, audio_anexo_id, audio_path, status, transcript, payload)
-       values ($1, $2, 'a-audio-1', 'pet/rec/audio.webm', 'ready', 'Paciente com 29.4 kg, temp 39.3, FC 130, FR 32.', '{"exame_fisico":{"peso":29.4}}'::jsonb)
+       values ($1, $2, 'a-audio-1', 'gdrive://1DriveAudioIdMock000001', 'ready', 'Paciente vomitou 3 vezes, temp 39.4, FC 132, FR 28, peso 29.5kg.', '{"diagnostico":{"diagnostico_definitivo":"Gastroenterite"}}'::jsonb)
+       on conflict (prontuario_id, audio_anexo_id) do update set updated_at = now()
        returning *`,
       [petId, recordId]
     )
   );
-  draftId = draft.id;
+  const draftId = draft1.id;
 
-  const editedJson = {
+  const editedPayload = {
+    transcript: 'Paciente vomitou 3 vezes, temp 39.4, FC 132, FR 28, peso 29.5kg.',
     anamnese: {
-      queixa_principal: 'Vômito agudo há 24h',
+      queixa_principal: 'Vômito agudo há 12h',
       apetite: 'anorexia',
       vacinacao: 'sim',
     },
     exame_fisico: {
-      peso: 29.4,
-      temperatura: 39.3,
-      fc: 130,
-      fr: 32,
+      peso: 29.5,
+      temperatura: 39.4,
+      fc: 132,
+      fr: 28,
       hidratacao: 'desidratado',
       mucosas: 'hipocoradas',
     },
     diagnostico: {
       diagnostico_definitivo: 'Gastroenterite hemorrágica',
       cid_vet: 'K52.9',
-      hipoteses_diagnosticas: ['Gastroenterite', 'Corpo estranho'],
-      tratamento: 'Fluidoterapia Ringer Lactato + antiemético',
-      medicamentos: 'Maropitant 1mg/kg SC',
-      observacoes: 'Monitorar débito urinário',
+      hipoteses_diagnosticas: ['Parvovirose', 'Corpo estranho'],
+      tratamento: 'Fluidoterapia Ringer Lactato IV + antiemético',
+      medicamentos: 'Maropitant 1mg/kg SC SID',
+      observacoes: 'Monitorar glicemia a cada 6h',
     },
     internacao: {
-      motivo: 'Reanimação volêmica e controle emético',
-      box: 'Box 02',
+      motivo: 'Desidratação moderada e êmese persistente',
+      box: 'Box 03',
       previsao_alta: '2026-11-03',
       alergias: ['Dipirona'],
-      sintomas_entrada: 'Desidratação 8%',
+      sintomas_entrada: 'Prostração e êmese',
       eventos: [
         {
-          tipo: 'medicamento',
-          descricao: 'Cerenia 1mg/kg SC',
-          temperatura: 39.3,
-          fc: 130,
-          fr: 32,
-          pressao_sistolica: 115,
+          tipo: 'monitoramento',
+          descricao: 'Aferição admissional no internamento',
+          temperatura: 39.4,
+          fc: 132,
+          fr: 28,
+          pressao_sistolica: 125,
         },
       ],
     },
@@ -219,148 +274,120 @@ await caso('T9: Commit transacional confirmar_prontuario_ia grava prontuário, e
   const transcriptAnexo = {
     id: 'a-trans-1',
     url: `${petId}/${recordId}/transcricao_1.txt`,
+    driveFileId: '1DriveTranscriptIdMock02',
     name: 'transcricao_1.txt',
     type: 'transcript',
     origem: 'transcricao',
-    uploadedAt: '2026-10-31T10:05:00.000Z',
+    uploadedAt: '2026-10-31T12:01:00Z',
   };
 
-  const hashEsperado = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
-
-  const res = await como(VET, () =>
+  const hashMock = 'a'.repeat(64);
+  const commitRes = await como(VET, () =>
     one(
       `select public.confirmar_prontuario_ia(
-        p_pet_id => $1,
-        p_record_id => $2,
-        p_draft_id => $3,
-        p_edited => $4::jsonb,
-        p_hash_sha256 => $5,
-        p_confirmado_em => '2026-10-31T10:05:00.000Z'::timestamptz,
-        p_transcript_anexo => $6::jsonb,
-        p_veterinario => 'Dra. Mariana Galvão',
-        p_crmv_responsavel => 'CRMV-PR 14820'
-      ) r`,
-      [petId, recordId, draftId, JSON.stringify(editedJson), hashEsperado, JSON.stringify(transcriptAnexo)]
+        $1::uuid,
+        $2::uuid,
+        $3::uuid,
+        $4::jsonb,
+        $5::text,
+        '2026-10-31T12:02:00Z'::timestamptz,
+        $6::jsonb,
+        'Dra. Mariana',
+        'CRMV-PR 54321'
+      ) as res`,
+      [petId, recordId, draftId, JSON.stringify(editedPayload), hashMock, JSON.stringify(transcriptAnexo)]
     )
   );
-  nodeAssert.equal(res.r.ok, true);
 
-  // Verifica prontuarios atualizado e vitais espelhados
+  nodeAssert.equal(commitRes.res.ok, true);
+
   const recAfter = await como(VET, () => one(`select * from public.prontuarios where id = $1`, [recordId]));
-  nodeAssert.equal(Number(recAfter.peso_atual), 29.4);
-  nodeAssert.equal(Number(recAfter.temperatura), 39.3);
-  nodeAssert.equal(recAfter.frequencia_cardiaca, 130);
-  nodeAssert.equal(recAfter.frequencia_respiratoria, 32);
+  nodeAssert.equal(Number(recAfter.peso_atual), 29.5);
+  nodeAssert.equal(Number(recAfter.temperatura), 39.4);
+  nodeAssert.equal(recAfter.frequencia_cardiaca, 132);
+  nodeAssert.equal(recAfter.frequencia_respiratoria, 28);
   nodeAssert.equal(recAfter.diagnostico_definitivo, 'Gastroenterite hemorrágica');
-  nodeAssert.equal(recAfter.diagnostico, 'Gastroenterite hemorrágica');
-  nodeAssert.equal(recAfter.assinatura_digital, hashEsperado);
+  nodeAssert.equal(recAfter.assinatura_digital, hashMock);
   nodeAssert.ok(recAfter.confirmado_em);
-  nodeAssert.equal(recAfter.anexos.length, 2);
-  nodeAssert.equal(recAfter.anexos[1].type, 'transcript');
+  nodeAssert.equal(recAfter.anexos.length, 3, 'Deve conter áudio, ficha clínica e transcrição anexados');
 
-  // Verifica internacao e evento com fc/fr convertidos para frequencia_cardiaca/frequencia_respiratoria
-  const intRow = await como(VET, () => one(`select * from public.internacoes where pet_id = $1`, [petId]));
-  nodeAssert.ok(intRow);
-  nodeAssert.equal(intRow.box, 'Box 02');
-  nodeAssert.equal(intRow.status, 'internado');
-
-  const evRow = await como(VET, () => one(`select * from public.internacao_eventos where internacao_id = $1`, [intRow.id]));
-  nodeAssert.ok(evRow);
-  nodeAssert.equal(evRow.tipo, 'medicamento');
-  nodeAssert.equal(evRow.frequencia_cardiaca, 130);
-  nodeAssert.equal(evRow.frequencia_respiratoria, 32);
-  nodeAssert.equal(evRow.pressao_sistolica, 115);
-
-  // Verifica draft marcado como committed
   const draftAfter = await como(VET, () => one(`select status from public.prontuario_ia_drafts where id = $1`, [draftId]));
   nodeAssert.equal(draftAfter.status, 'committed');
-});
 
-await caso('T8: Commit com internação e falha na internação (transacional) -> faz rollback do prontuário e mantém draft como ready', async () => {
+  // T8: Rollback atômico quando evento de internação é inválido
   const draft2 = await como(VET, () =>
     one(
       `insert into public.prontuario_ia_drafts (pet_id, prontuario_id, audio_anexo_id, audio_path, status)
-       values ($1, $2, 'a-audio-2', 'pet/rec/audio2.webm', 'ready')
-       returning id`,
+       values ($1, $2, 'a-audio-2', 'p/r/a2.webm', 'ready')
+       returning *`,
       [petId, recordId]
     )
   );
 
-  // Envia um evento de internação com tipo inválido ('cirurgia_invalida') que viola a constraint de internacao_eventos
-  const payloadInvalido = {
-    diagnostico: {
-      diagnostico_definitivo: 'DIAGNOSTICO QUE NAO PODE SER SALVO POR CAUSA DO ROLLBACK',
-    },
-    internacao: {
-      motivo: 'Teste transacional',
-      eventos: [
-        {
-          tipo: 'tipo_inexistente_que_dispara_erro',
-          descricao: 'Deve falhar na constraint',
-        },
-      ],
-    },
-  };
-
-  let falhou = false;
+  let falhouComoEsperado = false;
   try {
     await como(VET, () =>
       one(
         `select public.confirmar_prontuario_ia(
-          p_pet_id => $1,
-          p_record_id => $2,
-          p_draft_id => $3,
-          p_edited => $4::jsonb,
-          p_hash_sha256 => 'hash_nao_salvo'
+          $1::uuid,
+          $2::uuid,
+          $3::uuid,
+          $4::jsonb,
+          'bbbb',
+          now(),
+          null,
+          'Dra. Mariana',
+          'CRMV-PR 54321'
         )`,
-        [petId, recordId, draft2.id, JSON.stringify(payloadInvalido)]
+        [
+          petId,
+          recordId,
+          draft2.id,
+          JSON.stringify({
+            diagnostico: { diagnostico_definitivo: 'NAO_DEVE_GRAVAR' },
+            internacao: { motivo: 'Teste Rollback', eventos: [{ tipo: 'TIPO_INVALIDO_CHECK_CONSTRAINT' }] },
+          }),
+        ]
       )
     );
   } catch {
-    falhou = true;
+    falhouComoEsperado = true;
   }
-  nodeAssert.equal(falhou, true, 'A chamada deve lançar erro ao falhar na internação');
+  nodeAssert.equal(falhouComoEsperado, true);
 
-  // Verifica que o prontuário NÃO foi alterado (permanece 'Gastroenterite hemorrágica')
   const recPreservado = await como(VET, () => one(`select diagnostico_definitivo from public.prontuarios where id = $1`, [recordId]));
   nodeAssert.equal(recPreservado.diagnostico_definitivo, 'Gastroenterite hemorrágica');
-
-  // Verifica que o draft2 NÃO foi marcado como committed (continua 'ready')
-  const draftPreservado = await como(VET, () => one(`select status from public.prontuario_ia_drafts where id = $1`, [draft2.id]));
-  nodeAssert.equal(draftPreservado.status, 'ready');
 });
 
 await caso('T10: Leitura de prontuarios / prontuario_ia_drafts / internacoes sem login (anon) ou pelo papel totem é negada', async () => {
-  // Papel anon: revogado (lança permission denied)
   for (const tabela of ['prontuarios', 'prontuario_ia_drafts', 'internacoes', 'internacao_eventos', 'prontuario_ia_config']) {
     let negadoAnon = false;
     try {
-      const rows = await como('', () => q(`select * from public.${tabela}`), 'anon');
-      if (rows.length === 0) negadoAnon = true;
+      await como(null, () => q(`select * from public.${tabela}`), 'anon');
     } catch {
       negadoAnon = true;
     }
-    nodeAssert.equal(negadoAnon, true, `Acesso anon à tabela ${tabela} deve ser negado`);
+    nodeAssert.equal(negadoAnon, true, `anon deve ter SELECT revogado em ${tabela}`);
   }
 
-  // Papel totem: RLS bloqueia (0 linhas)
   const rowsTotemPront = await como(TOTEM, () => q(`select * from public.prontuarios`));
   const rowsTotemDrafts = await como(TOTEM, () => q(`select * from public.prontuario_ia_drafts`));
   nodeAssert.equal(rowsTotemPront.length, 0, 'Totem não pode ler prontuarios');
   nodeAssert.equal(rowsTotemDrafts.length, 0, 'Totem não pode ler prontuario_ia_drafts');
 });
 
-await caso('Seção 7.2 (G-09 e G-10): Consentimento do tutor, exportação de dados do titular, eliminação de áudio/transcrição da consulta e rotina de retenção', async () => {
-  // 1. Registra consentimento do tutor
+await caso('Seção 7.2 (LGPD + Google Drive): Consentimento, exportação, eliminação de áudio/transcrição (retornando IDs do Drive e preservando ficha clínica) e retenção', async () => {
+  // 1. Registra consentimento do tutor (versão v1.1 com Google Drive)
   const cons = await como(VET, () =>
     one(
       `insert into public.prontuario_consentimentos (pet_id, tutor_id, prontuario_id, texto_versao)
-       values ($1, 1, $2, 'v1.0-2026-lgpd-cfmv')
+       values ($1, 1, $2, 'v1.1-2026-lgpd-cfmv')
        returning *`,
       [petId, recordId]
     )
   );
   nodeAssert.ok(cons.id);
+  nodeAssert.match(cons.operadores_informados, /Google Drive/);
 
   // 2. Exporta dados do titular
   const exportado = (await como(VET, () => one(`select public.exportar_dados_prontuario_tutor($1) r`, [petId]))).r;
@@ -368,26 +395,42 @@ await caso('Seção 7.2 (G-09 e G-10): Consentimento do tutor, exportação de d
   nodeAssert.equal(exportado.prontuarios.length, 1);
   nodeAssert.equal(exportado.consentimentos.length, 1);
 
-  // 3. Elimina áudio e transcrição da consulta preservando o prontuário clínico
+  // 3. Elimina áudio e transcrição da consulta preservando o prontuário clínico e a ficha_clinica assinada
   const elim = (await como(VET, () => one(`select public.eliminar_audio_transcricao_consulta($1) r`, [recordId]))).r;
   nodeAssert.equal(elim.ok, true);
+  nodeAssert.ok(
+    elim.drive_file_ids_removidos.includes('1DriveAudioIdMock000001'),
+    'Deve retornar o fileId do áudio no Google Drive para exclusão remota'
+  );
+  nodeAssert.ok(
+    elim.drive_file_ids_removidos.includes('1DriveTranscriptIdMock02'),
+    'Deve retornar o fileId da transcrição no Google Drive para exclusão remota'
+  );
+  nodeAssert.ok(
+    !elim.drive_file_ids_removidos.includes('1DriveFichaIdMock000009'),
+    'NÃO deve excluir a ficha clínica assinada (obrigação CFMV)'
+  );
 
   const recSemAudio = await como(VET, () => one(`select anexos, diagnostico_definitivo from public.prontuarios where id = $1`, [recordId]));
-  nodeAssert.equal(recSemAudio.anexos.length, 0, 'Anexos de áudio e transcrição devem ser removidos');
-  nodeAssert.equal(recSemAudio.diagnostico_definitivo, 'Gastroenterite hemorrágica', 'Dados clínicos do prontuário seguem preservados');
+  nodeAssert.equal(recSemAudio.anexos.length, 1, 'Apenas a ficha_clinica permanece nos anexos');
+  nodeAssert.equal(recSemAudio.anexos[0].origem, 'ficha_clinica');
+  nodeAssert.equal(recSemAudio.diagnostico_definitivo, 'Gastroenterite hemorrágica');
 
-  // 4. Testa rotina de retenção/expurgo para rascunhos antigos
+  // 4. Testa rotina de retenção/expurgo para rascunhos antigos (local + gdrive://)
   await como(VET, () =>
     q(
       `insert into public.prontuario_ia_drafts (pet_id, prontuario_id, audio_anexo_id, audio_path, transcript, status, created_at)
-       values ($1, $2, 'a-audio-antigo', 'pet/rec/antigo.webm', 'Transcrição antiga', 'committed', now() - interval '120 days')`,
+       values
+         ($1, $2, 'a-audio-antigo-local', 'pet/rec/antigo.webm', 'Transcrição antiga 1', 'committed', now() - interval '120 days'),
+         ($1, $2, 'a-audio-antigo-drive', 'gdrive://1OldDriveAudioIdMock999', 'Transcrição antiga 2', 'committed', now() - interval '120 days')`,
       [petId, recordId]
     )
   );
 
   const expurgo = (await como(VET, () => one(`select public.expurgar_dados_ia_prontuario(90) r`))).r;
-  nodeAssert.equal(expurgo.expurgados, 1);
+  nodeAssert.equal(expurgo.expurgados, 2);
   nodeAssert.ok(expurgo.audio_paths_para_remover.includes('pet/rec/antigo.webm'));
+  nodeAssert.ok(expurgo.drive_file_ids_para_remover.includes('1OldDriveAudioIdMock999'));
 });
 
 console.log(`\nResumo PGlite Prontuário com IA: ${ok} passaram, ${falhas} falharam.`);

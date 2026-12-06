@@ -19,7 +19,7 @@ const ModuloGuard = () => {
 
   if (!podeAcessarRota(pathname, papelAtual)) {
     if (papelAtual === 'veterinario') {
-      return <Navigate to="/dashboard" replace />;
+      return <Navigate to="/prontuario" replace />;
     }
     if (papelAtual === 'totem') {
       return <Navigate to="/totem" replace />;

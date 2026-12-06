@@ -29,7 +29,7 @@ function painelDoBancoAntigo(linhas: LinhaLegado[]): TvPainel {
   return {
     config: {
       nome: 'Atendimento', subtitulo: 'Painel de Atendimento Presencial', cor_marca: '#2294aa', logo_path: null, tv_som: true,
-      tv_privacidade: false, tv_layout: 'lateral', tv_video_mudo: true, tv_aviso_segundos: 12,
+      tv_privacidade: false, tv_layout: 'tela_cheia', tv_video_size: '2_3', tv_video_mudo: true, tv_aviso_segundos: 12,
     },
     atual: chamados[0] ? chamada(chamados[0]) : null,
     recentes: chamados.slice(1, 5).map(chamada),

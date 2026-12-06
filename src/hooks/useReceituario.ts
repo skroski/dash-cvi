@@ -15,10 +15,12 @@ import {
   gerarSugestaoCopilotoLocal,
   extrairContextoEntradaClinica,
   localizarRegraBulario,
+  sanearRegraBulario,
   detectarRiscoMdr1PorRaca,
 } from '@/lib/receituarioMotor';
 import {
   type ModalidadeAssinatura,
+  type RegistroReceita,
   gerarCodigoVerificacaoReceita,
   calcularHashSha256Prescricao,
 } from '@/lib/receituarioPdf';
@@ -29,18 +31,9 @@ export interface VeterinarioReceituario {
   crmv: string;
 }
 
-export interface PrescricaoHistorico {
-  id: string;
-  codigo_verificacao: string;
-  paciente_snapshot: PacienteContexto;
-  veterinario_nome: string;
-  veterinario_crmv: string;
-  hipotese_diagnostica?: string | null;
-  itens_prescricao: ItemPrescricao[];
+export interface PrescricaoHistorico extends RegistroReceita {
+  status?: 'rascunho' | 'emitida' | 'cancelada';
   cronograma: SlotCronograma[];
-  modalidade_assinatura: ModalidadeAssinatura;
-  hash_sha256: string;
-  assinado_em: string;
   tempo_emissao_segundos?: number | null;
   itens_sugeridos_ia: number;
   itens_mantidos_ia: number;
@@ -84,14 +77,16 @@ export function useReceituario() {
       // 1. Nome e logo da clínica
       const [{ data: cfgAtend }, { data: cfgFila }] = await Promise.all([
         db.from('atendimento_config').select('nome_empresa').eq('singleton', true).maybeSingle(),
-        db.from('fila_config').select('nome_exibicao,logo_path').eq('singleton', true).maybeSingle(),
+        db.from('fila_config').select('nome_exibicao,logo_path,logo_url').eq('singleton', true).maybeSingle(),
       ]);
 
       const nomeEmp = cfgFila?.nome_exibicao || cfgAtend?.nome_empresa || 'Clínica Veterinária';
       setClinicaNome(nomeEmp);
-      if (cfgFila?.logo_path) {
-        const publicUrl = supabase.storage.from('fila-midias').getPublicUrl(cfgFila.logo_path).data.publicUrl;
-        setClinicaLogoUrl(publicUrl);
+      const logoResolvida =
+        cfgFila?.logo_url ||
+        (cfgFila?.logo_path ? supabase.storage.from('fila-midias').getPublicUrl(cfgFila.logo_path).data.publicUrl : null);
+      if (logoResolvida) {
+        setClinicaLogoUrl(logoResolvida);
       }
 
       // 2. Bulário do banco (se migrado) mesclado ao padrão
@@ -103,33 +98,35 @@ export function useReceituario() {
 
       if (Array.isArray(rowsBulario) && rowsBulario.length > 0) {
         setBulario(
-          rowsBulario.map((r: any) => ({
-            slug: r.slug,
-            principio_ativo: r.principio_ativo,
-            nome_comercial_sugerido: r.nome_comercial_sugerido,
-            classe_terapeutica: r.classe_terapeutica,
-            tipo_padrao: r.tipo_padrao,
-            icone_via: r.icone_via,
-            especies_permitidas: r.especies_permitidas || ['canina', 'felina'],
-            especies_contraindicadas: r.especies_contraindicadas || [],
-            motivo_contraindicacao_especie: r.motivo_contraindicacao_especie,
-            risco_mdr1: Boolean(r.risco_mdr1),
-            mensagem_mdr1: r.mensagem_mdr1,
-            dose_padrao_mg_kg: Number(r.dose_padrao_mg_kg),
-            dose_min_mg_kg: Number(r.dose_min_mg_kg),
-            dose_max_mg_kg: Number(r.dose_max_mg_kg),
-            dose_toxica_mg_kg: r.dose_toxica_mg_kg !== null ? Number(r.dose_toxica_mg_kg) : null,
-            dose_felina_max_mg_kg: r.dose_felina_max_mg_kg !== null ? Number(r.dose_felina_max_mg_kg) : null,
-            alerta_felino_especifico: r.alerta_felino_especifico,
-            frequencia_horas_padrao: Number(r.frequencia_horas_padrao),
-            duracao_dias_padrao: Number(r.duracao_dias_padrao),
-            condicao_alimentar: r.condicao_alimentar || 'com_alimento',
-            apresentacoes: Array.isArray(r.apresentacoes) ? r.apresentacoes : [],
-            interacoes_classes: r.interacoes_classes || [],
-            comorbidades_cautela: r.comorbidades_cautela || [],
-            orientacoes_padrao: r.orientacoes_padrao,
-            palavras_chave: r.palavras_chave || [],
-          }))
+          rowsBulario.map((r: any) =>
+            sanearRegraBulario({
+              slug: r.slug,
+              principio_ativo: r.principio_ativo,
+              nome_comercial_sugerido: r.nome_comercial_sugerido,
+              classe_terapeutica: r.classe_terapeutica,
+              tipo_padrao: r.tipo_padrao,
+              icone_via: r.icone_via,
+              especies_permitidas: r.especies_permitidas || ['canina', 'felina'],
+              especies_contraindicadas: r.especies_contraindicadas || [],
+              motivo_contraindicacao_especie: r.motivo_contraindicacao_especie,
+              risco_mdr1: Boolean(r.risco_mdr1),
+              mensagem_mdr1: r.mensagem_mdr1,
+              dose_padrao_mg_kg: Number(r.dose_padrao_mg_kg),
+              dose_min_mg_kg: Number(r.dose_min_mg_kg),
+              dose_max_mg_kg: Number(r.dose_max_mg_kg),
+              dose_toxica_mg_kg: r.dose_toxica_mg_kg !== null ? Number(r.dose_toxica_mg_kg) : null,
+              dose_felina_max_mg_kg: r.dose_felina_max_mg_kg !== null ? Number(r.dose_felina_max_mg_kg) : null,
+              alerta_felino_especifico: r.alerta_felino_especifico,
+              frequencia_horas_padrao: Number(r.frequencia_horas_padrao),
+              duracao_dias_padrao: Number(r.duracao_dias_padrao),
+              condicao_alimentar: r.condicao_alimentar || 'com_alimento',
+              apresentacoes: Array.isArray(r.apresentacoes) ? r.apresentacoes : [],
+              interacoes_classes: r.interacoes_classes || [],
+              comorbidades_cautela: r.comorbidades_cautela || [],
+              orientacoes_padrao: r.orientacoes_padrao,
+              palavras_chave: r.palavras_chave || [],
+            })
+          )
         );
       }
 
@@ -257,6 +254,8 @@ export function useReceituario() {
           nome_pet: string | null;
           raca_pet: string | null;
           porte_pet: string | null;
+          pet_id?: string | null;
+          pet_especie?: string | null;
         }>;
       }
     } catch {
@@ -277,6 +276,8 @@ export function useReceituario() {
       nome_pet: string | null;
       raca_pet: string | null;
       porte_pet: string | null;
+      pet_id?: string | null;
+      pet_especie?: string | null;
     }>;
   }, []);
 
@@ -516,7 +517,7 @@ export function useReceituario() {
       });
 
       const itensMantidosIa = params.itens.filter((i) => i.origem_ia).length;
-      const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://painel.cvi.com.br';
+      const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://painel.suaclinica.com.br';
       const urlValidacaoPublica = `${originUrl}/validar-receita/${codigoVerificacao}`;
 
       // Sem o registro no banco o QR Code do PDF levaria a "receita não encontrada":
@@ -587,6 +588,7 @@ export function useReceituario() {
       }
 
       const dadosPdf = {
+        prescricaoId: recInserida.id as string,
         codigoVerificacao,
         clinicaNome,
         clinicaLogoUrl,

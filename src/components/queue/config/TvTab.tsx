@@ -7,7 +7,7 @@ import { Label } from '@/components/ui/label';
 import { Progress } from '@/components/ui/progress';
 import { Switch } from '@/components/ui/switch';
 import { LIMITE_VIDEO_MB, useFilaMidias } from '@/hooks/useFilaConfig';
-import { TV_LAYOUT_DESCRICAO, TV_LAYOUT_LABEL, type TvLayout } from '@/types/filaConfig';
+import { TV_LAYOUT_DESCRICAO, TV_LAYOUT_LABEL, TV_VIDEO_SIZE_LABEL, type TvLayout, type TvVideoSize } from '@/types/filaConfig';
 import EnderecoCopiavel from './EnderecoCopiavel';
 import { formatarBytes, type AbaConfigProps } from './tipos';
 
@@ -87,6 +87,34 @@ export default function TvTab({ valor, alterar, somenteLeitura }: AbaConfigProps
           ))}
         </div>
       </div>
+
+      {valor.tvLayout !== 'tela_cheia' && (
+        <div className="space-y-2">
+          <Label className="text-xs">Proporção do Vídeo na TV (padrão: 2/3 de vídeo)</Label>
+          <div className="grid gap-2 sm:grid-cols-3">
+            {(Object.keys(TV_VIDEO_SIZE_LABEL) as TvVideoSize[]).map((tamanho) => (
+              <button
+                key={tamanho}
+                type="button"
+                disabled={somenteLeitura}
+                onClick={() => alterar({ tvVideoSize: tamanho })}
+                className={`rounded-lg border p-3 text-left transition ${
+                  (valor.tvVideoSize || '2_3') === tamanho ? 'border-primary bg-primary/5 ring-1 ring-primary' : 'hover:bg-muted/50'
+                }`}
+              >
+                <p className="text-sm font-semibold">{TV_VIDEO_SIZE_LABEL[tamanho]}</p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {tamanho === '2_3'
+                    ? 'Vídeo ocupa 2/3 da tela e o painel de chamadas 1/3.'
+                    : tamanho === '1_2'
+                      ? 'Meio a meio equilibrado (50% vídeo e 50% chamadas).'
+                      : 'Vídeo em 1/3 com listas abaixo e destaque para a senha em 2/3.'}
+                </p>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="flex items-center justify-between gap-3 rounded-lg border p-3">

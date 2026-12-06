@@ -14,7 +14,7 @@ import {
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import type { QueueItem, QueueRoom, QueueService } from '@/types/vetbotsModules';
+import type { QueueItem, QueueRoom, QueueService } from '@/types/fila';
 
 interface QueueMetricsTabProps {
   items: QueueItem[];

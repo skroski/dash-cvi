@@ -12,6 +12,7 @@ import {
   extrairContextoEntradaClinica,
   detectarRiscoMdr1PorRaca,
   localizarRegraBulario,
+  sanearRegraBulario,
 } from '../../../src/lib/receituarioMotor.ts';
 import {
   escaparHtmlReceita,
@@ -20,7 +21,12 @@ import {
   calcularHashSha256Prescricao,
   gerarMatrizQrVisual,
   montarHtmlReceituarioPdf,
+  montarResumoWhatsappTutor,
+  montarDadosDoHistorico,
+  telefoneParaWhatsapp,
+  telefoneWhatsappValido,
 } from '../../../src/lib/receituarioPdf.ts';
+import { filtroBuscaReceitas } from '../../../src/lib/receituarioBusca.ts';
 
 test('RF-03 e Seção 8.1: Amoxicilina + Clavulanato 12,5 mg/kg em cão de 12 kg gera 150 mg e Synulox 250 mg (1/2 comprimido)', () => {
   const regra = localizarRegraBulario('amoxicilina-clavulanato', BULARIO_PADRAO);
@@ -194,4 +200,120 @@ test('RF-08 e Segurança: PDF escapa HTML malicioso (anti-XSS), mascara telefone
   assert.ok(!html.includes('<img src=x onerror=alert(1)>'), 'Atributos maliciosos são escapados');
   assert.ok(html.includes(hash));
   assert.ok(html.includes('<svg'));
+});
+
+const registroAntigo = () => {
+  const item = calcularPosologiaItem({
+    paciente: { especie: 'canina', peso_kg: 12.5 },
+    principio_ativo: 'Fármaco Manual',
+    nome_comercial_sugerido: '',
+    dose_mg_kg: 5,
+    frequencia_horas: 24,
+    duracao_dias: 1,
+    condicao_alimentar: 'com_alimento',
+    orientacoes_tutor: '',
+  });
+  // Item digitado à mão: sem nome comercial e sem orientação.
+  item.nome_comercial_sugerido = '';
+  item.orientacoes_tutor = '';
+  return {
+    id: 'abc',
+    codigo_verificacao: 'RX-2026-ABCDEF',
+    paciente_snapshot: { tutor_nome: 'Ana', nome: 'Bidu', especie: 'canina' as const, peso_kg: 12.5 },
+    veterinario_nome: 'Dra. Ana',
+    veterinario_crmv: 'CRMV-PR 1',
+    itens_prescricao: [item],
+    cronograma: gerarGradeCronograma([item]),
+    observacoes_gerais: 'Retorno em 10 dias.',
+    modalidade_assinatura: 'assinatura_eletronica_crmv' as const,
+    hash_sha256: 'f'.repeat(64),
+    assinado_em: '2026-11-30T12:00:00.000Z',
+  };
+};
+
+test('Histórico: reimpressão e reenvio mantêm observações, id e link de validação', () => {
+  const dados = montarDadosDoHistorico(registroAntigo(), { nome: 'Clínica Exemplo', origem: 'https://painel.exemplo' });
+  assert.equal(dados.prescricaoId, 'abc');
+  assert.equal(dados.observacoesGerais, 'Retorno em 10 dias.');
+  assert.equal(dados.urlValidacaoPublica, 'https://painel.exemplo/validar-receita/RX-2026-ABCDEF');
+  assert.match(montarHtmlReceituarioPdf(dados), /Retorno em 10 dias\./);
+});
+
+test('WhatsApp: mensagem leva observações e alimentação, sem campos vazios', () => {
+  const msg = montarResumoWhatsappTutor(
+    montarDadosDoHistorico(registroAntigo(), { nome: 'Clínica Exemplo', origem: 'https://painel.exemplo' })
+  );
+  assert.match(msg, /1\. \*Fármaco Manual\*\n/);
+  assert.doesNotMatch(msg, /\*\*/);
+  assert.doesNotMatch(msg, /Cuidado:/);
+  assert.match(msg, /Alimentação: /);
+  assert.match(msg, /por \*1 dia\*/);
+  assert.match(msg, /12,5 kg/);
+  assert.match(msg, /Observações:\*\nRetorno em 10 dias\./);
+});
+
+test('WhatsApp: normalização e validação do número do tutor', () => {
+  assert.equal(telefoneParaWhatsapp('(41) 99999-0000'), '5541999990000');
+  assert.equal(telefoneParaWhatsapp('5541999990000@s.whatsapp.net'), '5541999990000');
+  assert.equal(telefoneWhatsappValido(telefoneParaWhatsapp('99999-0000')), false);
+  assert.equal(telefoneWhatsappValido('5'.repeat(16)), false);
+});
+
+test('Histórico: filtro de busca remove caracteres da sintaxe do PostgREST', () => {
+  assert.equal(filtroBuscaReceitas(' a '), null);
+  assert.equal(filtroBuscaReceitas('%%,)('), null);
+  const filtro = filtroBuscaReceitas('Thor),id.neq.(0')!;
+  assert.equal(filtro.split(',').length, 4);
+  assert.match(filtro, /paciente_snapshot->>tutor_nome\.ilike\.%Thor id\.neq\. 0%/);
+});
+
+test('Bulário: saneamento neutraliza contraindicação espúria de CSV sem afetar bloqueios reais', () => {
+  const amoxCorrompida = {
+    ...BULARIO_PADRAO[0],
+    slug: 'synulox-50-amoxicilina-clavulanato',
+    principio_ativo: 'Amoxicilina + Clavulanato',
+    especies_permitidas: ['canina', 'felina'] as const,
+    especies_contraindicadas: ['canina', 'felina'] as const,
+    motivo_contraindicacao_especie: null,
+  };
+  const saneada = sanearRegraBulario({
+    ...amoxCorrompida,
+    especies_permitidas: [...amoxCorrompida.especies_permitidas],
+    especies_contraindicadas: [...amoxCorrompida.especies_contraindicadas],
+  });
+  assert.deepEqual(saneada.especies_contraindicadas, []);
+
+  const itemCanino = calcularPosologiaItem({
+    regra: saneada,
+    paciente: { especie: 'canina', peso_kg: 3 },
+    dose_mg_kg: 12.5,
+  });
+  const validacao = validarSegurancaPrescricao(
+    { tutor_nome: 'Tutor', nome: 'Chloe', especie: 'canina', peso_kg: 3 },
+    [itemCanino],
+    [
+      {
+        ...amoxCorrompida,
+        especies_permitidas: [...amoxCorrompida.especies_permitidas],
+        especies_contraindicadas: [...amoxCorrompida.especies_contraindicadas],
+      },
+    ]
+  );
+  assert.equal(validacao.bloqueia_emissao, false);
+  assert.equal(validacao.alertas.some((a) => a.categoria === 'especie_toxica'), false);
+
+  // Bloqueio real (Paracetamol em felinos) continua intacto
+  const paracetamol = localizarRegraBulario('paracetamol', BULARIO_PADRAO)!;
+  assert.equal(paracetamol.especies_contraindicadas.includes('felina'), true);
+});
+
+test('Bulário: localizarRegraBulario não confunde fármacos com mesmo prefixo de sal (Cloridrato)', () => {
+  const bularioOrdenado = [...BULARIO_PADRAO].sort((a, b) =>
+    a.principio_ativo.localeCompare(b.principio_ativo)
+  );
+  const tramadol = localizarRegraBulario('Cloridrato de Tramadol', bularioOrdenado);
+  assert.equal(tramadol?.slug, 'tramadol');
+
+  const loperamida = localizarRegraBulario('Cloridrato de Loperamida', bularioOrdenado);
+  assert.equal(loperamida?.slug, 'loperamida');
 });

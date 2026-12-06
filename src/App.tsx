@@ -52,13 +52,13 @@ const App = () => (
               <Routes>
                 <Route path="/" element={<Index />} />
                 <Route path="/tv" element={<QueueTvPage />} />
-                <Route path="/chamar" element={<QueueRoomCallerPage />} />
-                <Route path="/chamar/:roomId" element={<QueueRoomCallerPage />} />
                 <Route path="/validar-receita" element={<PrescriptionValidationPage />} />
                 <Route path="/validar-receita/:codigo" element={<PrescriptionValidationPage />} />
                 <Route element={<ProtectedRoute />}>
-                  {/* Totem: login com papel "totem", fora do AppShell (tela cheia de quiosque) */}
+                  {/* Totem e Chamador do Consultório: login obrigatório, fora do AppShell (tela dedicada) */}
                   <Route path="/totem" element={<QueueTotemPage />} />
+                  <Route path="/chamar" element={<QueueRoomCallerPage />} />
+                  <Route path="/chamar/:roomId" element={<QueueRoomCallerPage />} />
                   <Route element={<AppShell />}>
                     <Route element={<ModuloGuard />}>
                       <Route path="/dashboard" element={<Dashboard />} />

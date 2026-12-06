@@ -2,7 +2,6 @@
 import { useMemo } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { supabase } from '@/integrations/supabase/client';
-import { ENV_DEFAULTS } from '@/config/env';
 import { FILA_CONFIG_PADRAO, type FilaConfig, type FilaMidia } from '@/types/filaConfig';
 
 // Tipos gerados pelo Supabase só conhecem fila_config/fila_midias depois de `supabase gen types`.
@@ -29,6 +28,7 @@ const CAMPOS: Record<keyof FilaConfig, string> = {
   tvSom: 'tv_som',
   tvPrivacidade: 'tv_privacidade',
   tvLayout: 'tv_layout',
+  tvVideoSize: 'tv_video_size',
   tvVideoMudo: 'tv_video_mudo',
   tvAvisoSegundos: 'tv_aviso_segundos',
   tvMostrarTutor: 'tv_mostrar_tutor',
@@ -120,11 +120,24 @@ async function enviarArquivo(path: string, file: File, onProgress?: (percentual:
   const token = data.session?.access_token;
   if (!token) throw new Error('Sessão expirada. Entre novamente.');
 
+  const clienteRaw = supabase as unknown as { supabaseUrl?: string; supabaseKey?: string };
+  const viteEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
+  const supabaseUrl = clienteRaw.supabaseUrl || viteEnv.VITE_SUPABASE_URL || '';
+  const supabaseKey =
+    clienteRaw.supabaseKey ||
+    viteEnv.VITE_SUPABASE_ANON_KEY ||
+    viteEnv.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    '';
+
+  if (!supabaseUrl || !supabaseKey) {
+    throw new Error('Configuração do Supabase ausente para upload de arquivos.');
+  }
+
   await new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', `${ENV_DEFAULTS.SUPABASE_URL}/storage/v1/object/${BUCKET_FILA}/${path}`);
+    xhr.open('POST', `${supabaseUrl}/storage/v1/object/${BUCKET_FILA}/${path}`);
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-    xhr.setRequestHeader('apikey', ENV_DEFAULTS.SUPABASE_ANON_KEY);
+    xhr.setRequestHeader('apikey', supabaseKey);
     xhr.setRequestHeader('x-upsert', 'false');
     // Nome do arquivo é único e nunca muda: pode ficar um ano no cache do navegador/CDN (economiza tráfego).
     xhr.setRequestHeader('cache-control', 'max-age=31536000');

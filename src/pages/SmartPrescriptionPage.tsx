@@ -69,7 +69,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { useReceituario } from '@/hooks/useReceituario';
+import { useReceituario, type PrescricaoHistorico } from '@/hooks/useReceituario';
 import {
   type EspeciePaciente,
   type ViaAdministracao,
@@ -91,11 +91,12 @@ import {
   type DadosEmissaoReceituario,
   MODALIDADE_ASSINATURA_PADRAO,
   gerarMatrizQrVisual,
-  montarResumoWhatsappTutor,
+  montarDadosDoHistorico,
   imprimirOuExportarReceituarioPdf,
   mascararTelefoneTutor,
 } from '@/lib/receituarioPdf';
-import { sendText } from '@/services/uazapi';
+import { HistoricoReceitasDialog } from '@/components/receituario/HistoricoReceitasDialog';
+import { PainelEnvioWhatsapp } from '@/components/receituario/PainelEnvioWhatsapp';
 
 const COMORBIDADES_OPCOES = [
   { id: 'insuficiencia_renal', label: 'Insuficiência renal' },
@@ -118,6 +119,22 @@ const FREQUENCIAS_RAPIDAS = [
 const DURACOES_RAPIDAS = [3, 5, 7, 10, 14, 21, 30];
 
 const ESPECIES_VALIDAS: EspeciePaciente[] = ['canina', 'felina', 'silvestre'];
+
+function normalizarEspecieParam(valor?: string | null): EspeciePaciente | null {
+  if (!valor) return null;
+  const limpo = valor
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+  if (ESPECIES_VALIDAS.includes(limpo as EspeciePaciente)) return limpo as EspeciePaciente;
+  if (limpo.includes('felin') || limpo.includes('gato') || limpo.includes('gata') || limpo === 'cat') return 'felina';
+  if (limpo.includes('silv') || limpo.includes('exot') || limpo.includes('ave') || limpo.includes('coelho') || limpo.includes('roedor')) {
+    return 'silvestre';
+  }
+  if (limpo.includes('canin') || limpo.includes('cao') || limpo.includes('cachorr') || limpo === 'dog') return 'canina';
+  return null;
+}
 
 const ROTULO_ESPECIE: Record<EspeciePaciente, string> = {
   canina: 'Cão',
@@ -247,12 +264,6 @@ function CampoDecimal({
   );
 }
 
-/** Deixa só dígitos e põe o DDI 55 em números brasileiros sem código do país. */
-function telefoneParaWhatsapp(telefone?: string | null): string {
-  const digitos = (telefone || '').replace(/\D/g, '');
-  return digitos.length === 10 || digitos.length === 11 ? `55${digitos}` : digitos;
-}
-
 function pacienteNovo(dados: Partial<PacienteContexto> = {}): PacienteContexto {
   return {
     tutor_nome: '',
@@ -268,6 +279,19 @@ function pacienteNovo(dados: Partial<PacienteContexto> = {}): PacienteContexto {
     ...dados,
   };
 }
+
+type ReconhecimentoVoz = {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onstart: (() => void) | null;
+  onend: (() => void) | null;
+  onerror: (() => void) | null;
+  onresult: ((event: { results?: ArrayLike<ArrayLike<{ transcript?: string }>> }) => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+};
 
 export default function SmartPrescriptionPage() {
   const [searchParams] = useSearchParams();
@@ -298,7 +322,7 @@ export default function SmartPrescriptionPage() {
 
   // Paciente: vem da URL (prontuário / fila) ou começa vazio. O peso nunca é estimado.
   const [paciente, setPaciente] = useState<PacienteContexto>(() => {
-    const especieUrl = searchParams.get('especie') as EspeciePaciente | null;
+    const especieUrl = normalizarEspecieParam(searchParams.get('especie'));
     const pesoUrl = Number(searchParams.get('peso'));
     const clienteUrl = Number(searchParams.get('cliente_id'));
     return pacienteNovo({
@@ -306,7 +330,7 @@ export default function SmartPrescriptionPage() {
       tutor_nome: searchParams.get('tutor') || '',
       tutor_telefone: searchParams.get('telefone') || '',
       nome: searchParams.get('pet') || '',
-      especie: especieUrl && ESPECIES_VALIDAS.includes(especieUrl) ? especieUrl : 'canina',
+      especie: especieUrl ?? 'canina',
       raca: searchParams.get('raca') || '',
       idade_texto: searchParams.get('idade') || '',
       peso_kg: pesoUrl > 0 && pesoUrl <= 250 ? pesoUrl : 0,
@@ -331,6 +355,8 @@ export default function SmartPrescriptionPage() {
       nome_pet: string | null;
       raca_pet: string | null;
       porte_pet: string | null;
+      pet_id?: string | null;
+      pet_especie?: string | null;
     }>
   >([]);
 
@@ -340,6 +366,22 @@ export default function SmartPrescriptionPage() {
   const [abaEsquerda, setAbaEsquerda] = useState<'ia' | 'bulario' | 'historico'>('ia');
   const [buscaBulario, setBuscaBulario] = useState('');
   const buscaBularioRef = useRef<HTMLInputElement>(null);
+  const recognitionRef = useRef<ReconhecimentoVoz | null>(null);
+  const textoBaseDitadoRef = useRef<string>('');
+
+  // Cancela qualquer ditado ativo ao desmontar a página
+  useEffect(() => {
+    return () => {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // ignore
+        }
+        recognitionRef.current = null;
+      }
+    };
+  }, []);
 
   // Itens da receita
   const [itensPrescricao, setItensPrescricao] = useState<ItemPrescricao[]>([]);
@@ -357,7 +399,9 @@ export default function SmartPrescriptionPage() {
   const [modalAberto, setModalAberto] = useState<boolean>(false);
   const [emitindo, setEmitindo] = useState<boolean>(false);
   const [receitaEmitida, setReceitaEmitida] = useState<DadosEmissaoReceituario | null>(null);
-  const [enviandoWpp, setEnviandoWpp] = useState<boolean>(false);
+  const [revisandoEnvio, setRevisandoEnvio] = useState<boolean>(false);
+  const [historicoAberto, setHistoricoAberto] = useState<boolean>(false);
+  const [receitaDoHistorico, setReceitaDoHistorico] = useState<PrescricaoHistorico | null>(null);
 
   // Escolhe o veterinário quando a lista do banco carrega (o da URL, se existir; senão o primeiro)
   useEffect(() => {
@@ -441,7 +485,7 @@ export default function SmartPrescriptionPage() {
       pacienteNovo({
         ...dados,
         id: salvo?.id ?? null,
-        especie: salvo?.especie ?? 'canina',
+        especie: dados.especie ?? salvo?.especie ?? 'canina',
         raca: dados.raca || salvo?.raca || '',
         idade_texto: salvo?.idade_texto || '',
         mutacao_mdr1: Boolean(salvo?.mutacao_mdr1),
@@ -551,45 +595,83 @@ export default function SmartPrescriptionPage() {
 
   // Ditado por voz no navegador
   const alternarDitadoVoz = () => {
-    type Reconhecimento = {
-      lang: string;
-      continuous: boolean;
-      interimResults: boolean;
-      onstart: () => void;
-      onend: () => void;
-      onerror: () => void;
-      onresult: (event: { results?: ArrayLike<ArrayLike<{ transcript?: string }>> }) => void;
-      start: () => void;
-    };
-    const janela = window as unknown as Record<string, (new () => Reconhecimento) | undefined>;
+    const janela = window as unknown as Record<string, (new () => ReconhecimentoVoz) | undefined>;
     const SpeechRecognitionApi = janela.SpeechRecognition || janela.webkitSpeechRecognition;
 
     if (!SpeechRecognitionApi) {
       toast.error('Ditado por voz não funciona neste navegador. Use o Chrome ou digite o texto.');
       return;
     }
+
+    // Se já estiver ouvindo, para o reconhecimento ativo
     if (ouvindoVoz) {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
       setOuvindoVoz(false);
       return;
     }
 
     try {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // ignore
+        }
+      }
+
+      // Salva o texto inicial digitado antes de ditar, para concatenar sem repetir
+      textoBaseDitadoRef.current = entradaClinica.trim();
+
       const recognition = new SpeechRecognitionApi();
+      recognitionRef.current = recognition;
       recognition.lang = 'pt-BR';
-      recognition.continuous = false;
+      recognition.continuous = true;
       recognition.interimResults = false;
-      recognition.onstart = () => setOuvindoVoz(true);
-      recognition.onend = () => setOuvindoVoz(false);
-      recognition.onerror = () => setOuvindoVoz(false);
+
+      recognition.onstart = () => {
+        setOuvindoVoz(true);
+      };
+
+      recognition.onend = () => {
+        setOuvindoVoz(false);
+        recognitionRef.current = null;
+      };
+
+      recognition.onerror = () => {
+        setOuvindoVoz(false);
+        recognitionRef.current = null;
+      };
+
       recognition.onresult = (event) => {
-        const transcrito = event?.results?.[0]?.[0]?.transcript;
-        if (transcrito) {
-          setEntradaClinica((prev) => (prev ? `${prev.trim()} ${transcrito}` : transcrito));
+        const results = event?.results;
+        if (!results) return;
+
+        // Reconstrói todos os blocos falados na sessão atual
+        // Isso evita que eventos intermediários ou sucessivos repitam palavras anteriores
+        let transcricaoSessao = '';
+        for (let i = 0; i < results.length; i++) {
+          const trecho = results[i]?.[0]?.transcript?.trim();
+          if (trecho) {
+            transcricaoSessao = transcricaoSessao ? `${transcricaoSessao} ${trecho}` : trecho;
+          }
+        }
+
+        if (transcricaoSessao) {
+          const base = textoBaseDitadoRef.current;
+          setEntradaClinica(base ? `${base} ${transcricaoSessao}` : transcricaoSessao);
         }
       };
+
       recognition.start();
     } catch {
       setOuvindoVoz(false);
+      recognitionRef.current = null;
     }
   };
 
@@ -756,6 +838,7 @@ export default function SmartPrescriptionPage() {
 
   const abrirRevisao = () => {
     setReceitaEmitida(null);
+    setRevisandoEnvio(false);
     setResponsabilidadeConfirmada(false);
     setModalAberto(true);
   };
@@ -790,24 +873,6 @@ export default function SmartPrescriptionPage() {
     }
   };
 
-  const handleEnviarWhatsapp = async () => {
-    if (!receitaEmitida) return;
-    const numero = telefoneParaWhatsapp(receitaEmitida.paciente.tutor_telefone);
-    if (numero.length < 12) {
-      toast.error('WhatsApp do tutor ausente ou incompleto. Use DDD + número.');
-      return;
-    }
-    try {
-      setEnviandoWpp(true);
-      await sendText(numero, montarResumoWhatsappTutor(receitaEmitida));
-      toast.success('Receita e horários enviados ao WhatsApp do tutor.');
-    } catch {
-      toast.error('Não foi possível enviar pelo WhatsApp agora. Verifique a conexão do WhatsApp da clínica.');
-    } finally {
-      setEnviandoWpp(false);
-    }
-  };
-
   /** Copia uma receita antiga sem o peso: as doses só voltam a valer com o peso de hoje. */
   const carregarDoHistorico = (hist: (typeof historicoPrescricoes)[number]) => {
     const pesoAntigo = Number(hist.paciente_snapshot?.peso_kg) || 0;
@@ -816,6 +881,7 @@ export default function SmartPrescriptionPage() {
     setItensPrescricao(Array.isArray(hist.itens_prescricao) ? hist.itens_prescricao : []);
     setItensSugeridosIaCount(0);
     setEntradaClinica(hist.hipotese_diagnostica || '');
+    setObservacoesGerais(hist.observacoes_gerais || '');
     setOverrideJustificativa('');
     setReceitaEmitida(null);
     setFilaItemIdVinculado(null);
@@ -823,44 +889,43 @@ export default function SmartPrescriptionPage() {
     toast.info('Receita copiada. Pese o paciente: as doses são recalculadas com o peso de hoje.');
   };
 
-  const reimprimirDoHistorico = (hist: (typeof historicoPrescricoes)[number]) => {
-    imprimirOuExportarReceituarioPdf({
-      codigoVerificacao: hist.codigo_verificacao,
-      clinicaNome,
-      clinicaLogoUrl,
-      veterinarioNome: hist.veterinario_nome,
-      veterinarioCrmv: hist.veterinario_crmv,
-      modalidadeAssinatura: hist.modalidade_assinatura,
-      hashSha256: hist.hash_sha256,
-      assinadoEmIso: hist.assinado_em,
-      urlValidacaoPublica: `${window.location.origin}/validar-receita/${hist.codigo_verificacao}`,
-      paciente: hist.paciente_snapshot,
-      hipoteseDiagnostica: hist.hipotese_diagnostica,
-      itens: hist.itens_prescricao,
-      cronograma: hist.cronograma || [],
-    });
+  const reimprimirDoHistorico = (hist: PrescricaoHistorico) => {
+    imprimirOuExportarReceituarioPdf(
+      montarDadosDoHistorico(hist, { nome: clinicaNome, logoUrl: clinicaLogoUrl, origem: window.location.origin })
+    );
+  };
+
+  const abrirHistorico = (receita: PrescricaoHistorico | null = null) => {
+    setReceitaDoHistorico(receita);
+    setHistoricoAberto(true);
   };
 
   const corBanner = validacaoSeguranca.cor_semantica;
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-slate-50/70 dark:bg-slate-950 lg:overflow-hidden">
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b bg-background px-4 py-3">
+      <header data-tour="receituario-header" className="flex flex-wrap items-center justify-between gap-3 border-b bg-background px-4 py-3">
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-teal-600 text-white">
             <Stethoscope className="h-5 w-5" aria-hidden="true" />
           </div>
           <div>
-            <h1 className="text-lg font-bold tracking-tight text-foreground">Receituário</h1>
+            <h1 className="text-lg font-bold tracking-tight text-foreground">Receituário Inteligente com IA</h1>
             <p className="text-sm text-muted-foreground">
               Escolha o paciente, monte a receita e emita. As doses são calculadas pelo peso.
             </p>
           </div>
         </div>
-        <Button type="button" variant="outline" size="sm" onClick={() => confirmarDescarte(novaReceita)} className="gap-1.5">
-          <RotateCcw className="h-4 w-4" aria-hidden="true" />
-          Nova receita
-        </Button>
+        <div className="flex gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={() => abrirHistorico()} className="gap-1.5">
+            <History className="h-4 w-4" aria-hidden="true" />
+            Histórico de receitas
+          </Button>
+          <Button type="button" variant="outline" size="sm" onClick={() => confirmarDescarte(novaReceita)} className="gap-1.5">
+            <RotateCcw className="h-4 w-4" aria-hidden="true" />
+            Nova receita
+          </Button>
+        </div>
       </header>
 
       <div className="grid grid-cols-1 lg:min-h-0 lg:flex-1 lg:grid-cols-12">
@@ -869,7 +934,7 @@ export default function SmartPrescriptionPage() {
           aria-label="Paciente e sugestões"
           className="flex flex-col border-b lg:col-span-5 lg:min-h-0 lg:border-b-0 lg:border-r bg-background lg:overflow-y-auto lg:[scrollbar-gutter:stable] lg:[overscroll-behavior:contain] p-4 space-y-4"
         >
-          <Card className="shadow-sm">
+          <Card data-tour="receituario-paciente" className="shadow-sm">
             <CardHeader className="pb-3 pt-4 px-4">
               <div className="flex items-center justify-between gap-2">
                 <CardTitle className="text-sm font-bold flex items-center gap-2">
@@ -948,7 +1013,7 @@ export default function SmartPrescriptionPage() {
                   <div className="absolute z-20 mt-1 max-h-56 w-full overflow-y-auto rounded-md border bg-popover p-1 shadow-md">
                     {resultadosClientes.map((cli) => (
                       <button
-                        key={cli.id}
+                        key={`${cli.id}-${cli.pet_id ?? 'sem-pet'}`}
                         type="button"
                         className="flex w-full items-center justify-between gap-2 rounded px-2.5 py-2 text-left text-sm hover:bg-accent"
                         onClick={() => confirmarDescarte(() => {
@@ -959,6 +1024,7 @@ export default function SmartPrescriptionPage() {
                               tutor_telefone: cli.telefone,
                               nome: cli.nome_pet || '',
                               raca: cli.raca_pet || '',
+                              ...(cli.pet_id && cli.pet_especie ? { especie: cli.pet_especie as PacienteContexto['especie'] } : {}),
                             },
                             null
                           );
@@ -1133,7 +1199,7 @@ export default function SmartPrescriptionPage() {
               [
                 { id: 'ia', rotulo: 'Sugerir com IA', icone: Sparkles },
                 { id: 'bulario', rotulo: 'Bulário', icone: Search },
-                { id: 'historico', rotulo: `Histórico (${historicoPrescricoes.length})`, icone: History },
+                { id: 'historico', rotulo: 'Recentes', icone: History },
               ] as const
             ).map((aba) => (
               <button
@@ -1348,6 +1414,9 @@ export default function SmartPrescriptionPage() {
 
           {abaEsquerda === 'historico' ? (
             <div className="space-y-2">
+              <Button type="button" variant="outline" size="sm" className="w-full text-xs" onClick={() => abrirHistorico()}>
+                Ver todas, buscar por pet, tutor ou data
+              </Button>
               {historicoPrescricoes.length === 0 ? (
                 <div className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
                   Nenhuma receita emitida ainda.
@@ -1367,7 +1436,10 @@ export default function SmartPrescriptionPage() {
                       {hist.paciente_snapshot?.tutor_nome} · {hist.veterinario_nome} ·{' '}
                       {new Date(hist.assinado_em).toLocaleString('pt-BR')}
                     </div>
-                    <div className="flex items-center justify-end gap-1.5 pt-1">
+                    <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1">
+                      <Button type="button" variant="ghost" size="sm" className="h-8 text-xs" onClick={() => abrirHistorico(hist)}>
+                        Ver / enviar
+                      </Button>
                       <Button type="button" variant="outline" size="sm" className="h-8 text-xs" onClick={() => confirmarDescarte(() => carregarDoHistorico(hist))}>
                         Copiar para nova receita
                       </Button>
@@ -1386,12 +1458,14 @@ export default function SmartPrescriptionPage() {
         {/* ===================== DIREITA: receita, horários e emissão ===================== */}
         <section
           aria-label="Receita"
+          data-tour="receituario-itens"
           className="flex flex-col lg:col-span-7 lg:min-h-0 lg:overflow-y-auto lg:[scrollbar-gutter:stable] lg:[overscroll-behavior:contain] p-4 space-y-4"
         >
           {itensPrescricao.length > 0 ? (
             <div
               role="status"
               aria-live="polite"
+              data-tour="receituario-seguranca"
               className={`rounded-xl border-2 p-3.5 ${
                 corBanner === 'vermelho'
                   ? 'border-red-500 bg-red-50 text-red-950 dark:bg-red-950/40 dark:text-red-200'
@@ -1778,7 +1852,7 @@ export default function SmartPrescriptionPage() {
           </div>
 
           {gradeCronograma.length > 0 ? (
-            <Card className="shadow-sm">
+            <Card data-tour="receituario-cronograma" className="shadow-sm">
               <CardHeader className="py-3 px-4 border-b bg-muted/30">
                 <div className="flex flex-wrap items-center justify-between gap-1">
                   <CardTitle className="text-sm font-bold flex items-center gap-1.5">
@@ -1910,7 +1984,7 @@ export default function SmartPrescriptionPage() {
                 />
               </div>
 
-              <div className="flex flex-col items-stretch gap-2 pt-2 border-t sm:flex-row sm:items-center sm:justify-between">
+              <div data-tour="receituario-acoes" className="flex flex-col items-stretch gap-2 pt-2 border-t sm:flex-row sm:items-center sm:justify-between">
                 <p className="text-xs text-muted-foreground" aria-live="polite">
                   {pendencias.length > 0 ? `Falta: ${pendencias.join(', ')}.` : 'Tudo pronto para revisar e emitir.'}
                 </p>
@@ -1937,7 +2011,7 @@ export default function SmartPrescriptionPage() {
           if (!emitindo) setModalAberto(aberto);
         }}
       >
-        <DialogContent className="max-w-lg">
+        <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto">
           {receitaEmitida ? (
             <>
               <DialogHeader>
@@ -1969,6 +2043,13 @@ export default function SmartPrescriptionPage() {
                   </Link>
                 </div>
               </div>
+              {revisandoEnvio ? (
+                <PainelEnvioWhatsapp
+                  key={receitaEmitida.codigoVerificacao}
+                  dados={receitaEmitida}
+                  onFechar={() => setRevisandoEnvio(false)}
+                />
+              ) : null}
               <DialogFooter className="gap-2 sm:justify-between">
                 <Button type="button" variant="ghost" onClick={novaReceita}>
                   Nova receita
@@ -1977,17 +2058,12 @@ export default function SmartPrescriptionPage() {
                   <Button
                     type="button"
                     variant="outline"
-                    disabled={enviandoWpp || !receitaEmitida.paciente.tutor_telefone}
-                    title={receitaEmitida.paciente.tutor_telefone ? undefined : 'Informe o WhatsApp do tutor'}
-                    onClick={handleEnviarWhatsapp}
+                    disabled={revisandoEnvio}
+                    onClick={() => setRevisandoEnvio(true)}
                     className="gap-1.5"
                   >
-                    {enviandoWpp ? (
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Send className="h-4 w-4" aria-hidden="true" />
-                    )}
-                    {enviandoWpp ? 'Enviando…' : 'Enviar ao WhatsApp'}
+                    <Send className="h-4 w-4" aria-hidden="true" />
+                    Enviar ao WhatsApp
                   </Button>
                   <Button
                     type="button"
@@ -2099,6 +2175,21 @@ export default function SmartPrescriptionPage() {
           )}
         </DialogContent>
       </Dialog>
+
+      <HistoricoReceitasDialog
+        aberto={historicoAberto}
+        onAbertoChange={setHistoricoAberto}
+        receitaInicial={receitaDoHistorico}
+        clinicaNome={clinicaNome}
+        clinicaLogoUrl={clinicaLogoUrl}
+        onCopiar={(receita) => {
+          setHistoricoAberto(false);
+          confirmarDescarte(() => {
+            carregarDoHistorico(receita);
+            setAbaEsquerda('ia');
+          });
+        }}
+      />
 
       <AlertDialog
         open={descartePendente !== null}

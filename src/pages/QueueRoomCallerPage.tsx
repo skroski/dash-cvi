@@ -30,7 +30,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { QUEUE_PRIORITY_LABEL } from '@/types/vetbotsModules';
+import { QUEUE_PRIORITY_LABEL } from '@/types/fila';
 
 type RoomInfo = {
   id: string;
@@ -86,6 +86,7 @@ export default function QueueRoomCallerPage() {
   const effectiveRoomId =
     routeRoomId ||
     searchParams.get('sala') ||
+    localStorage.getItem('fila_caller_room_id') ||
     localStorage.getItem('cvi_caller_room_id') ||
     '';
 
@@ -114,7 +115,7 @@ export default function QueueRoomCallerPage() {
         if (!currentRoomId && data.salas && data.salas.length === 1) {
           const onlyRoom = data.salas[0].id;
           setCurrentRoomId(onlyRoom);
-          localStorage.setItem('cvi_caller_room_id', onlyRoom);
+          localStorage.setItem('fila_caller_room_id', onlyRoom);
         }
       }
     } catch (err) {
@@ -127,7 +128,7 @@ export default function QueueRoomCallerPage() {
   // Atualiza quando o ID da sala muda
   useEffect(() => {
     if (currentRoomId) {
-      localStorage.setItem('cvi_caller_room_id', currentRoomId);
+      localStorage.setItem('fila_caller_room_id', currentRoomId);
       // Mantém a query string sincronizada
       if (searchParams.get('sala') !== currentRoomId) {
         setSearchParams({ sala: currentRoomId }, { replace: true });
@@ -144,7 +145,9 @@ export default function QueueRoomCallerPage() {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'fila_chamadas' }, fetchRoomData)
       .subscribe();
 
-    const interval = window.setInterval(fetchRoomData, 10000);
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') fetchRoomData();
+    }, 30000);
 
     return () => {
       db.removeChannel(channel);

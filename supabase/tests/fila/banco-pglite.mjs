@@ -30,7 +30,12 @@ const LIDER = '33333333-3333-3333-3333-333333333333';
 
 const BASE_ANTIGA = (process.env.FILA_BASE ?? '20260829120000_chat_web_fila_prompt.sql,20260902120000_evolucao_fila_atendimento.sql').split(',');
 const V2 = process.env.FILA_V2 ?? '20261028100000_fila_presencial_v2.sql';
-const MIGRACOES = [...BASE_ANTIGA, V2];
+const EDITAR_REMOVER = process.env.FILA_EDITAR ?? '20261204120000_fila_editar_e_remover_item.sql';
+const MIGRACOES = [
+  ...BASE_ANTIGA,
+  V2,
+  ...(EDITAR_REMOVER && fs.existsSync(path.join(MIGRACOES_DIR, EDITAR_REMOVER)) ? [EDITAR_REMOVER] : []),
+];
 
 function ferramentas(db) {
   const q = async (sql, params) => (await db.query(sql, params)).rows;
@@ -669,7 +674,7 @@ await caso('auditoria do totem aponta função sem guarda, view que ignora a RLS
   assert.ok(objetos.includes('tabela_sem_rls:public.sem_rls'));
   assert.ok(!objetos.includes('funcao:public.exposta_com_guarda()'), 'função com checagem de papel não é acusada');
   assert.ok(!objetos.includes('view:public.vw_segura'), 'view com security_invoker não é acusada');
-  assert.ok(!achados.some((a) => /adicionar_item_fila|alterar_status_fila|sala_chamar_fila|sala_obter_fila|fila_tv_painel/.test(a.objeto)), 'as funções da fila estão protegidas');
+  assert.ok(!achados.some((a) => /adicionar_item_fila|alterar_status_fila|editar_item_fila|excluir_item_fila|sala_chamar_fila|sala_obter_fila|fila_tv_painel/.test(a.objeto)), 'as funções da fila estão protegidas');
   await como('', () => esperaErro(() => q('select * from public.fila_auditar_totem()'), 'permission denied'), 'anon');
   await comoAtendente(() => esperaErro(() => q('select * from public.fila_auditar_totem()'), 'permission denied'));
   await db.exec(`drop view public.vw_aberta; drop view public.vw_segura; drop table public.sem_rls; drop function public.exposta_sem_guarda(); drop function public.exposta_com_guarda()`);
@@ -770,5 +775,74 @@ await caso('senhas antigas ganham o ciclo do dia certo (no fuso da clínica), a 
   const tv = await f.como('', () => f.q('select * from public.fila_tv_estado()'), 'anon');
   assert.deepEqual(Object.keys(tv[0]), ['senha', 'pet_nome', 'veterinario_nome', 'sala', 'status', 'chamado_em']);
 });
+
+if (fs.existsSync(path.join(MIGRACOES_DIR, EDITAR_REMOVER))) {
+  await caso('editar_item_fila: altera dados, telefone, prioridade, serviço e sala (e limpa sala), bloqueando totem/anon/encerrado', async () => {
+    await limpar();
+    const a = await servico('A');
+    const e = await servico('E');
+    const s1 = await sala('Sala 01');
+    const item = await emitir({ servico: a, tutor: 'Tutor Google', pet: 'Rex', origem: 'agenda', sala: s1 });
+
+    const editado = await comoAtendente(() =>
+      one(
+        `select * from public.editar_item_fila(
+          p_item_id => $1, p_tutor_nome => 'Tutor Editado', p_pet_nome => 'Thor',
+          p_veterinario_nome => 'Dra. Ana', p_prioridade => 'prioridade',
+          p_motivo_resumido => 'Retorno pós-op', p_servico_id => $2,
+          p_sala_id => null, p_telefone => '(41) 99888-7766', p_limpar_sala => true
+        )`,
+        [item.id, e],
+      ),
+    );
+    assert.equal(editado.tutor_nome, 'Tutor Editado');
+    assert.equal(editado.pet_nome, 'Thor');
+    assert.equal(editado.veterinario_nome, 'Dra. Ana');
+    assert.equal(editado.prioridade, 'prioridade');
+    assert.equal(editado.motivo_resumido, 'Retorno pós-op');
+    assert.equal(editado.servico_id, e);
+    assert.equal(editado.sala_id, null, 'p_limpar_sala removeu a sala');
+    assert.equal(editado.telefone, '5541998887766', 'telefone normalizado com DDI');
+    assert.equal(editado.senha, item.senha, 'senha preservada ao editar');
+
+    await esperaErro(() =>
+      comoAtendente(() => one(`select * from public.editar_item_fila($1, '   ')`, [item.id])),
+      'Nome do tutor é obrigatório',
+    );
+    await esperaErro(() =>
+      comoAtendente(() => one(`select * from public.editar_item_fila($1, 'Ok', p_telefone => '123')`, [item.id])),
+      'Telefone inválido',
+    );
+    await como('', () => esperaErro(() => q(`select * from public.editar_item_fila('${item.id}', 'X')`), 'permission denied'), 'anon');
+    await comoTotem(() => esperaErro(() => one(`select * from public.editar_item_fila('${item.id}', 'X')`), 'Não autorizado'));
+
+    await acao(item.id, 'finalizar');
+    await esperaErro(() =>
+      comoAtendente(() => one(`select * from public.editar_item_fila($1, 'Depois do Fim')`, [item.id])),
+      'Não é possível editar atendimento já finalizado ou cancelado',
+    );
+  });
+
+  await caso('excluir_item_fila: remove da fila e cascateia chamadas, bloqueando anon e totem', async () => {
+    await limpar();
+    const a = await servico('A');
+    const s1 = await sala('Sala 01');
+    const item = await emitir({ servico: a, tutor: 'Para Remover', pet: 'Mel', origem: 'agenda' });
+    await acao(item.id, 'chamar', { sala: s1 });
+    assert.equal((await one('select count(*)::int n from public.fila_chamadas where item_id = $1', [item.id])).n, 1);
+
+    await como('', () => esperaErro(() => q(`select * from public.excluir_item_fila('${item.id}')`), 'permission denied'), 'anon');
+    await comoTotem(() => esperaErro(() => one(`select * from public.excluir_item_fila('${item.id}')`), 'Não autorizado'));
+
+    const removido = await comoAtendente(() => one('select * from public.excluir_item_fila($1)', [item.id]));
+    assert.equal(removido.id, item.id);
+    assert.equal((await one('select count(*)::int n from public.fila_itens where id = $1', [item.id])).n, 0);
+    assert.equal((await one('select count(*)::int n from public.fila_chamadas where item_id = $1', [item.id])).n, 0);
+    await esperaErro(() =>
+      comoAtendente(() => one('select * from public.excluir_item_fila($1)', [item.id])),
+      'Item da fila não encontrado',
+    );
+  });
+}
 
 resumo();

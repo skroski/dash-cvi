@@ -171,7 +171,7 @@ test('grava_info: aceita só campos permitidos, valida e-mail e limita tamanho',
   assert.deepEqual(r.rejeitados, [{ campo: 'cpf', motivo: 'campo_nao_permitido' }]);
   assert.deepEqual(sanearCadastro({ email: 'ruim' }).rejeitados, [{ campo: 'email', motivo: 'email_invalido' }]);
   assert.deepEqual(sanearCadastro({ nome: '   ', nome_pet: 5 as unknown as string }).valores, {});
-  assert.deepEqual(Object.keys(ferramentaGravaInfo().function.parameters.properties), ['nome', 'nome_pet', 'porte_pet', 'raca_pet', 'email', 'servico']);
+  assert.deepEqual(Object.keys(ferramentaGravaInfo().function.parameters.properties), ['nome', 'nome_pet', 'porte_pet', 'raca_pet', 'especie_pet', 'sexo_pet', 'email', 'servico']);
 });
 
 test('WhatsApp: converte markdown, divide por parágrafo, junta curtos e quebra longos', () => {

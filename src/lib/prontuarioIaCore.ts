@@ -20,6 +20,7 @@
 export type ProntuarioStatus = 'em_andamento' | 'finalizado' | 'alta' | 'obito';
 export type ProntuarioTipoAtendimento = 'consulta' | 'cirurgia' | 'internacao' | 'emergencia';
 export type ProntuarioIaDraftStatus = 'pending' | 'ready' | 'error' | 'committed';
+export type ProntuarioDriveMode = 'disabled' | 'mirror' | 'drive_only';
 
 export type ProntuarioAnexoType =
   | 'audio'
@@ -32,17 +33,22 @@ export type ProntuarioAnexoType =
 export type ProntuarioAnexoOrigem =
   | 'audio_consulta'
   | 'transcricao'
-  | 'upload_manual';
+  | 'upload_manual'
+  | 'ficha_clinica';
 
 /** Item de `prontuarios.anexos[]` (Seção 3.7). */
 export interface ProntuarioAnexo {
   id: string;
-  /** Path no bucket privado `medical-files` (`{pet_id}/{record_id}/{arquivo}`). */
+  /** Path no bucket privado `medical-files` (`{pet_id}/{record_id}/{arquivo}`) ou `gdrive://{fileId}`. */
   url: string;
   name: string;
   type: ProntuarioAnexoType;
   origem: ProntuarioAnexoOrigem;
   uploadedAt: string;
+  /** ID do arquivo sincronizado no Google Drive (quando integrado). */
+  driveFileId?: string | null;
+  /** Link de visualização autenticada no Google Drive da clínica. */
+  driveWebViewLink?: string | null;
 }
 
 /** Shape JSON de `prontuarios.anamnese` (Seção 3.5). */
@@ -96,6 +102,8 @@ export interface MedicalRecord {
   proxima_consulta?: string | null;
   assinatura_digital?: string | null;
   confirmado_em?: string | null;
+  drive_folder_id?: string | null;
+  drive_folder_url?: string | null;
   peso_atual?: number | null;
   temperatura?: number | null;
   frequencia_cardiaca?: number | null;
@@ -188,6 +196,8 @@ export interface ProntuarioIaRequest {
   recordId: string;
   /** Signed URL de vida curta (15 min — G-08). */
   audioUrl: string;
+  /** Path interno no bucket `medical-files` para download direto seguro no backend. */
+  audioPath?: string;
   audioAnexoId: string;
   systemPrompt: string;
   context: {
@@ -278,17 +288,44 @@ export const MEDICAL_FILES_BUCKET = 'medical-files';
  */
 export const MEDICAL_FILES_SIGNED_TTL = 15 * 60;
 
-/** Timeout máximo em estado `processing` (90 s = 30 tentativas de 3 s — Seção 9.3 e 9.5). */
-export const PRONTUARIO_IA_PROCESSING_TIMEOUT_MS = 90_000;
+/** Tamanho máximo de arquivo de áudio aceito pelo Whisper (25 MB). */
+export const PRONTUARIO_IA_MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+
+/** Timeout máximo em estado `processing` (300 s = 100 tentativas de 3 s — consultas longas). */
+export const PRONTUARIO_IA_PROCESSING_TIMEOUT_MS = 300_000;
 export const PRONTUARIO_IA_POLL_INTERVAL_MS = 3_000;
-export const PRONTUARIO_IA_MAX_POLL_ATTEMPTS = 30;
+export const PRONTUARIO_IA_MAX_POLL_ATTEMPTS = 100;
 
 /** Versão e texto padrão do Termo de Consentimento e Transferência Internacional (Seção 7.2 item 1, G-09). */
-export const TERMO_CONSENTIMENTO_IA_VERSAO = 'v1.0-2026-lgpd-cfmv';
+export const TERMO_CONSENTIMENTO_IA_VERSAO = 'v1.1-2026-lgpd-cfmv';
 export const TERMO_CONSENTIMENTO_IA_OPERADORES =
-  'Groq Inc. (transcrição de voz Whisper) e OpenAI OpCo, LLC (extração clínica GPT) — servidores nos Estados Unidos (EUA)';
+  'Groq Inc. (transcrição de voz Whisper), OpenAI OpCo, LLC (extração clínica GPT) e Google LLC (armazenamento em nuvem Google Drive, quando habilitado) — servidores nos Estados Unidos (EUA)';
 export const TERMO_CONSENTIMENTO_IA_TEXTO =
-  'O tutor foi informado e autorizou a gravação de áudio desta consulta para transcrição automatizada e auxílio na estruturação do rascunho de prontuário por Inteligência Artificial (operadores: Groq Inc. e OpenAI OpCo, LLC, com processamento internacional nos Estados Unidos, conforme arts. 7º, 11 e 33 da LGPD — Lei 13.709/2018). Nenhum dado de identificação civil ou contato do tutor é enviado no contexto da IA, e o prontuário passa obrigatoriamente por revisão e confirmação do médico-veterinário antes da gravação definitiva.';
+  'O tutor foi informado e autorizou a gravação de áudio desta consulta para transcrição automatizada e auxílio na estruturação do rascunho de prontuário por Inteligência Artificial, bem como o arquivamento seguro do áudio, transcrição e ficha clínica (operadores: Groq Inc., OpenAI OpCo, LLC e, quando habilitado pela clínica, Google LLC / Google Drive, com processamento e armazenamento internacional nos Estados Unidos, conforme arts. 7º, 11 e 33 da LGPD — Lei 13.709/2018). Nenhum dado de identificação civil ou contato do tutor é enviado no contexto da IA, e o prontuário passa obrigatoriamente por revisão e confirmação do médico-veterinário antes da gravação definitiva.';
+
+/** Extrai o ID válido (10 a 128 caracteres seguros) de uma pasta ou arquivo do Google Drive. */
+export function extractGoogleDriveId(input: string | null | undefined): string | null {
+  if (typeof input !== 'string') return null;
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  if (/^[A-Za-z0-9_-]{10,128}$/.test(trimmed)) return trimmed;
+
+  const folderMatch = trimmed.match(/\/folders\/([A-Za-z0-9_-]{10,128})/);
+  if (folderMatch) return folderMatch[1];
+
+  const fileMatch = trimmed.match(/\/d\/([A-Za-z0-9_-]{10,128})/);
+  if (fileMatch) return fileMatch[1];
+
+  const queryMatch = trimmed.match(/[?&]id=([A-Za-z0-9_-]{10,128})/);
+  if (queryMatch) return queryMatch[1];
+
+  return null;
+}
+
+/** Verifica se uma URL de anexo referencia um objeto arquivado exclusivamente no Google Drive (`gdrive://<id>`). */
+export function isGoogleDriveStorageUrl(url: string | null | undefined): boolean {
+  return typeof url === 'string' && /^gdrive:\/\/[A-Za-z0-9_-]{10,128}$/.test(url.trim());
+}
 
 /**
  * System prompt padrão (Seção 10).
@@ -714,6 +751,7 @@ export type ProntuarioIaEvent =
   | { type: 'RECORD_STOP'; audio?: Blob; petId: string }
   | { type: 'DRAFT_CREATED'; draftId: string }
   | { type: 'DRAFT_UPDATED'; row: DraftRow }
+  | { type: 'LOAD_DRAFT'; row: DraftRow }
   | { type: 'CONFIRM'; edited: ProntuarioIaResult }
   | { type: 'COMMIT_OK' }
   | { type: 'FAIL'; message: string; draftId?: string }
@@ -792,6 +830,37 @@ export function transitionProntuarioIaState(
       return state;
     }
 
+    case 'LOAD_DRAFT': {
+      if (event.row.status === 'ready') {
+        const rawPayload =
+          event.row.payload && typeof event.row.payload === 'object'
+            ? {
+                ...(event.row.payload as Record<string, unknown>),
+                transcript:
+                  (event.row.payload as Record<string, unknown>).transcript ??
+                  event.row.transcript ??
+                  undefined,
+              }
+            : { transcript: event.row.transcript ?? undefined };
+        return {
+          kind: 'ready',
+          draftId: event.row.id,
+          draft: coerceProntuarioIaResult(rawPayload),
+        };
+      }
+      if (event.row.status === 'pending') {
+        return { kind: 'processing', draftId: event.row.id };
+      }
+      if (event.row.status === 'error') {
+        return {
+          kind: 'error',
+          draftId: event.row.id,
+          message: event.row.error_message?.trim() || 'Falha ao processar o áudio na IA.',
+        };
+      }
+      return state;
+    }
+
     case 'CONFIRM': {
       if (state.kind === 'ready') {
         return { kind: 'committing', draftId: state.draftId };
@@ -854,6 +923,22 @@ export interface AppSettings {
   /** Retorna o prompt configurado ou `DEFAULT_PRONTUARIO_IA_SYSTEM_PROMPT`. */
   getSystemPrompt(): string;
   getVeterinario(): { nome?: string; crmv?: string };
+  /** Modo de arquivamento no Google Drive ('disabled' | 'mirror' | 'drive_only'). */
+  getDriveMode?(): ProntuarioDriveMode;
+}
+
+export interface DriveSyncResult {
+  ok: boolean;
+  skipped?: boolean;
+  driveMode?: ProntuarioDriveMode;
+  syncedCount?: number;
+  driveFolderId?: string | null;
+  driveFolderUrl?: string | null;
+  anexos?: ProntuarioAnexo[];
+}
+
+export interface DriveArchiver {
+  syncRecord(recordId: string, options?: { forceSync?: boolean }): Promise<DriveSyncResult>;
 }
 
 export interface PetDirectory {
@@ -867,6 +952,7 @@ export interface ProntuarioIaPorts {
   draftWatcher: DraftWatcher;
   settings: AppSettings;
   petDirectory: PetDirectory;
+  driveArchiver?: DriveArchiver;
 }
 
 // ─── 8. Orquestrador Agnóstico sobre as Portas (Seções 2, 6, 8 e 9) ─────────
@@ -875,8 +961,11 @@ export interface ProntuarioIaController {
   getState(): ProntuarioIaState;
   getRecordId(): string | null;
   getLastAudio(): { petId: string; audio: Blob; fileName: string } | null;
+  canRetry(): boolean;
   subscribe(listener: (state: ProntuarioIaState) => void): () => void;
-  processAudio(petId: string, audio: Blob, fileName?: string): Promise<void>;
+  processAudio(petId: string, audio: Blob, fileName?: string, targetRecordId?: string | null): Promise<void>;
+  reprocessAudioAnexo(petId: string, recordId: string, anexo: ProntuarioAnexo): Promise<void>;
+  loadExistingDraft(row: DraftRow): void;
   retryLastAudio(): Promise<void>;
   confirm(petId: string, recordId: string, edited: ProntuarioIaResult): Promise<void>;
   uploadManualAttachment(petId: string, recordId: string, file: Blob, fileName: string): Promise<ProntuarioAnexo>;
@@ -897,6 +986,7 @@ export function createProntuarioIaController(
   let state: ProntuarioIaState = { kind: 'idle' };
   let currentRecordId: string | null = null;
   let lastAudio: { petId: string; audio: Blob; fileName: string } | null = null;
+  let lastUploadedAnexo: { petId: string; recordId: string; anexo: ProntuarioAnexo } | null = null;
   let activeSubscription: DraftSubscription | null = null;
   let activeUnsubscribe: (() => void) | null = null;
   let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
@@ -951,18 +1041,90 @@ export function createProntuarioIaController(
         dispatch({
           type: 'FAIL',
           draftId,
-          message: 'Tempo limite de 90s excedido aguardando o processamento da IA. Você pode tentar novamente reutilizando o mesmo áudio.',
+          message:
+            'O processamento demorou mais do que o esperado. Verifique a lista de rascunhos em instantes ou clique em reprocessar.',
         });
       }
     }, timeoutMs);
   };
 
+  const dispatchExistingAnexoToAi = async (
+    petId: string,
+    recordId: string,
+    anexo: ProntuarioAnexo,
+    webhookUrl: string
+  ): Promise<void> => {
+    // [5] UPSERT em `prontuario_ia_drafts` (status='pending', reutiliza o mesmo anexo sem duplicar arquivo)
+    const draftId = await ports.repository.createDraft({
+      petId,
+      recordId,
+      audioAnexoId: anexo.id,
+      audioPath: anexo.url,
+    });
+
+    // [6] Inscreve-se no evento de UPDATE do draft + 1 leitura imediata de corrida
+    dispatch({ type: 'DRAFT_CREATED', draftId });
+    startWatching(draftId);
+
+    const immediateRow = await ports.repository.getDraft(draftId);
+    if (immediateRow && (immediateRow.status === 'ready' || immediateRow.status === 'error')) {
+      handleDraftRow(immediateRow);
+      return;
+    }
+
+    // [7] Gera signed URL (TTL curto de 15 min — G-08; lança se falhar — G-12) e faz POST no webhook
+    const signedAudioUrl = await ports.storage.signedUrl(anexo.url, MEDICAL_FILES_SIGNED_TTL);
+    if (!signedAudioUrl || !signedAudioUrl.trim()) {
+      throw new Error('Não foi possível gerar a URL assinada do áudio.');
+    }
+
+    const petCtx = await ports.petDirectory.getPetContext(petId);
+    const vet = ports.settings.getVeterinario();
+
+    const request: ProntuarioIaRequest = {
+      draftId,
+      petId,
+      recordId,
+      audioUrl: signedAudioUrl,
+      audioPath: isGoogleDriveStorageUrl(anexo.url) ? undefined : anexo.url,
+      audioAnexoId: anexo.id,
+      systemPrompt: ports.settings.getSystemPrompt() || DEFAULT_PRONTUARIO_IA_SYSTEM_PROMPT,
+      context: {
+        ...(petCtx?.species ? { species: petCtx.species } : {}),
+        ...(petCtx?.name ? { petName: petCtx.name } : {}),
+        ...(vet.nome ? { veterinario: vet.nome } : {}),
+        ...(vet.crmv ? { crmvResponsavel: vet.crmv } : {}),
+      },
+    };
+
+    await ports.aiGateway.requestProcessing(request, webhookUrl.trim());
+  };
+
   const processAudio = async (
     petId: string,
     audio: Blob,
-    fileName = `consulta_${Date.now()}.webm`
+    fileName = `consulta_${Date.now()}.webm`,
+    targetRecordId?: string | null
   ): Promise<void> => {
     lastAudio = { petId, audio, fileName };
+    lastUploadedAnexo = null;
+
+    if (audio.size === 0) {
+      dispatch({
+        type: 'FAIL',
+        message: 'O áudio está vazio. Grave novamente ou selecione outro arquivo.',
+      });
+      return;
+    }
+
+    if (audio.size > PRONTUARIO_IA_MAX_AUDIO_BYTES) {
+      const mb = (audio.size / (1024 * 1024)).toFixed(1);
+      dispatch({
+        type: 'FAIL',
+        message: `O arquivo de áudio tem ${mb} MB e excede o limite de 25 MB para transcrição por IA. Comprima ou divida o áudio antes de enviar.`,
+      });
+      return;
+    }
 
     const webhookUrl = ports.settings.getWebhookUrl();
     if (!webhookUrl || !webhookUrl.trim()) {
@@ -977,8 +1139,10 @@ export function createProntuarioIaController(
     dispatch({ type: 'RECORD_STOP', audio, petId });
 
     try {
-      // [2] Garantir prontuário ativo do pet
-      const record = await ports.repository.ensureActiveRecord(petId);
+      // [2] Garantir prontuário ativo do pet (ou usar a consulta selecionada)
+      const record = targetRecordId
+        ? { id: targetRecordId }
+        : await ports.repository.ensureActiveRecord(petId);
       currentRecordId = record.id;
 
       // [3] Upload do áudio para bucket privado `medical-files` (path: pet_id/record_id/arquivo)
@@ -996,50 +1160,9 @@ export function createProntuarioIaController(
         uploadedAt: new Date().toISOString(),
       };
       const savedAnexo = await ports.repository.appendAnexo(record.id, anexo);
+      lastUploadedAnexo = { petId, recordId: record.id, anexo: savedAnexo };
 
-      // [5] INSERT em `prontuario_ia_drafts` (status='pending')
-      const draftId = await ports.repository.createDraft({
-        petId,
-        recordId: record.id,
-        audioAnexoId: savedAnexo.id,
-        audioPath,
-      });
-
-      // [6] Inscreve-se no evento de UPDATE do draft + 1 leitura imediata de corrida
-      dispatch({ type: 'DRAFT_CREATED', draftId });
-      startWatching(draftId);
-
-      const immediateRow = await ports.repository.getDraft(draftId);
-      if (immediateRow && (immediateRow.status === 'ready' || immediateRow.status === 'error')) {
-        handleDraftRow(immediateRow);
-        return;
-      }
-
-      // [7] Gera signed URL (TTL curto de 15 min — G-08; lança se falhar — G-12) e faz POST no webhook
-      const signedAudioUrl = await ports.storage.signedUrl(audioPath, MEDICAL_FILES_SIGNED_TTL);
-      if (!signedAudioUrl || !signedAudioUrl.trim()) {
-        throw new Error('Não foi possível gerar a URL assinada do áudio.');
-      }
-
-      const petCtx = await ports.petDirectory.getPetContext(petId);
-      const vet = ports.settings.getVeterinario();
-
-      const request: ProntuarioIaRequest = {
-        draftId,
-        petId,
-        recordId: record.id,
-        audioUrl: signedAudioUrl,
-        audioAnexoId: savedAnexo.id,
-        systemPrompt: ports.settings.getSystemPrompt() || DEFAULT_PRONTUARIO_IA_SYSTEM_PROMPT,
-        context: {
-          ...(petCtx?.species ? { species: petCtx.species } : {}),
-          ...(petCtx?.name ? { petName: petCtx.name } : {}),
-          ...(vet.nome ? { veterinario: vet.nome } : {}),
-          ...(vet.crmv ? { crmvResponsavel: vet.crmv } : {}),
-        },
-      };
-
-      await ports.aiGateway.requestProcessing(request, webhookUrl.trim());
+      await dispatchExistingAnexoToAi(petId, record.id, savedAnexo, webhookUrl);
     } catch (err) {
       teardownWatcher();
       const msg = err instanceof Error ? err.message : 'Falha ao enviar áudio para processamento.';
@@ -1047,7 +1170,79 @@ export function createProntuarioIaController(
     }
   };
 
+  const reprocessAudioAnexo = async (
+    petId: string,
+    recordId: string,
+    anexo: ProntuarioAnexo
+  ): Promise<void> => {
+    const webhookUrl = ports.settings.getWebhookUrl();
+    if (!webhookUrl || !webhookUrl.trim()) {
+      dispatch({
+        type: 'FAIL',
+        message: 'O serviço de IA do prontuário não está disponível nesta instalação.',
+      });
+      return;
+    }
+
+    if (isGoogleDriveStorageUrl(anexo.url)) {
+      dispatch({
+        type: 'FAIL',
+        message:
+          'Este áudio foi movido exclusivamente para o Google Drive. Baixe o arquivo no botão "Abrir" e envie novamente para reprocessar.',
+      });
+      return;
+    }
+
+    lastUploadedAnexo = { petId, recordId, anexo };
+    currentRecordId = recordId;
+    teardownWatcher();
+    // Garante transição válida para uploading independente do estado anterior
+    if (state.kind !== 'idle' && state.kind !== 'error' && state.kind !== 'committed') {
+      dispatch({ type: 'RESET' });
+    }
+    dispatch({ type: 'RECORD_STOP', petId });
+
+    try {
+      await dispatchExistingAnexoToAi(petId, recordId, anexo, webhookUrl);
+    } catch (err) {
+      teardownWatcher();
+      const msg = err instanceof Error ? err.message : 'Falha ao reprocessar o áudio.';
+      dispatch({ type: 'FAIL', message: msg });
+    }
+  };
+
+  const loadExistingDraft = (row: DraftRow): void => {
+    teardownWatcher();
+    currentRecordId = row.prontuario_id;
+    if (row.audio_path && row.audio_anexo_id) {
+      lastUploadedAnexo = {
+        petId: row.pet_id,
+        recordId: row.prontuario_id,
+        anexo: {
+          id: row.audio_anexo_id,
+          url: row.audio_path,
+          name: row.audio_path.split('/').pop() || 'audio_consulta.webm',
+          type: 'audio',
+          origem: 'audio_consulta',
+          uploadedAt: row.created_at || new Date().toISOString(),
+        },
+      };
+    }
+    dispatch({ type: 'LOAD_DRAFT', row });
+    if (row.status === 'pending') {
+      startWatching(row.id);
+    }
+  };
+
   const retryLastAudio = async (): Promise<void> => {
+    if (lastUploadedAnexo && !isGoogleDriveStorageUrl(lastUploadedAnexo.anexo.url)) {
+      await reprocessAudioAnexo(
+        lastUploadedAnexo.petId,
+        lastUploadedAnexo.recordId,
+        lastUploadedAnexo.anexo
+      );
+      return;
+    }
     if (!lastAudio) {
       dispatch({
         type: 'FAIL',
@@ -1055,7 +1250,7 @@ export function createProntuarioIaController(
       });
       return;
     }
-    await processAudio(lastAudio.petId, lastAudio.audio, lastAudio.fileName);
+    await processAudio(lastAudio.petId, lastAudio.audio, lastAudio.fileName, currentRecordId);
   };
 
   const confirm = async (
@@ -1109,6 +1304,13 @@ export function createProntuarioIaController(
         crmvResponsavel: vet.crmv,
       });
 
+      // Se o Google Drive estiver ativo ('mirror' ou 'drive_only'), sincroniza áudio, transcrição e ficha clínica
+      // após o commit transacional sem comprometer o ato médico já salvo em caso de oscilação externa.
+      const driveMode = ports.settings.getDriveMode?.() ?? 'disabled';
+      if (ports.driveArchiver && driveMode !== 'disabled') {
+        await ports.driveArchiver.syncRecord(recordId).catch(() => null);
+      }
+
       teardownWatcher();
       dispatch({ type: 'COMMIT_OK' });
     } catch (err) {
@@ -1133,7 +1335,16 @@ export function createProntuarioIaController(
       origem: 'upload_manual',
       uploadedAt: new Date().toISOString(),
     };
-    return ports.repository.appendAnexo(recordId, anexo);
+    const saved = await ports.repository.appendAnexo(recordId, anexo);
+
+    const driveMode = ports.settings.getDriveMode?.() ?? 'disabled';
+    if (ports.driveArchiver && driveMode !== 'disabled') {
+      const syncRes = await ports.driveArchiver.syncRecord(recordId).catch(() => null);
+      const updated = syncRes?.anexos?.find((a) => a.id === saved.id);
+      if (updated) return updated;
+    }
+
+    return saved;
   };
 
   const reset = () => {
@@ -1150,6 +1361,7 @@ export function createProntuarioIaController(
     getState: () => state,
     getRecordId: () => currentRecordId,
     getLastAudio: () => lastAudio,
+    canRetry: () => Boolean(lastUploadedAnexo || lastAudio),
     subscribe: (listener) => {
       listeners.add(listener);
       return () => {
@@ -1157,6 +1369,8 @@ export function createProntuarioIaController(
       };
     },
     processAudio,
+    reprocessAudioAnexo,
+    loadExistingDraft,
     retryLastAudio,
     confirm,
     uploadManualAttachment,

@@ -17,6 +17,7 @@ import PendenciasSection from '@/components/pendencias/PendenciasSection';
 import TagPicker from '@/components/tags/TagPicker';
 import TagBadge from '@/components/tags/TagBadge';
 import { useTags } from '@/hooks/useTags';
+import PetsSection from '@/components/pets/PetsSection';
 
 interface ClientDetailSheetProps {
   isOpen: boolean;
@@ -28,6 +29,8 @@ interface ClientDetailSheetProps {
   isDeleteDialogOpen: boolean;
   setIsDeleteDialogOpen: (open: boolean) => void;
   handleDeleteContact: () => void;
+  /** Chamado quando a lista de pets muda (recarrega a tabela). */
+  onPetsAlterados?: () => void;
   isMessageDialogOpen: boolean;
   setIsMessageDialogOpen: (open: boolean) => void;
   messageText: string;
@@ -48,6 +51,7 @@ const ClientDetailSheet = ({
   isDeleteDialogOpen,
   setIsDeleteDialogOpen,
   handleDeleteContact,
+  onPetsAlterados,
   isMessageDialogOpen,
   setIsMessageDialogOpen,
   messageText,
@@ -130,31 +134,13 @@ const ClientDetailSheet = ({
             </div>
           </div>
           
-          <div className="space-y-4">
-            <h3 className="text-sm font-medium text-muted-foreground">
-              Informações do Pet
-            </h3>
-            <div className="grid grid-cols-[20px_1fr] gap-x-3 gap-y-4 items-start">
-              <Dog className="h-5 w-5 text-muted-foreground" />
-              <div>
-                <p className="text-sm font-medium">{selectedContact.petName || 'Não informado'}</p>
-                <p className="text-xs text-muted-foreground">Nome do Pet</p>
-              </div>
-              
-              <Dog className="h-5 w-5 text-muted-foreground" />
-              <div>
-                <p className="text-sm font-medium">{selectedContact.petBreed || 'Não informado'}</p>
-                <p className="text-xs text-muted-foreground">Raça</p>
-              </div>
-              
-              <Dog className="h-5 w-5 text-muted-foreground" />
-              <div>
-                <p className="text-sm font-medium">{selectedContact.petSize || 'Não informado'}</p>
-                <p className="text-xs text-muted-foreground">Porte</p>
-              </div>
-            </div>
-          </div>
-          
+          <PetsSection
+            tutorId={Number(selectedContact.id)}
+            tutorNome={selectedContact.name}
+            tutorTelefone={selectedContact.phone}
+            onAlterado={onPetsAlterados}
+          />
+
           <div className="space-y-3">
             <h3 className="text-sm font-medium text-muted-foreground">
               Observações

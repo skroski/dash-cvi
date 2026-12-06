@@ -7,15 +7,28 @@ import {
   tipoDisponivelParaAssistente, type RegraAgenda, type TipoAgenda,
 } from './agenda_catalogo.ts';
 import { emailValido, interpretarDataHora, MENSAGENS_AGENDA, nomesDePets } from './agenda_agendamento.ts';
+import { resolverPetsAgendamento, type PetAssistente } from './pets_cliente.ts';
 
 export type EventoNotificacaoAgenda = 'agendamento_criado' | 'agendamento_reagendado' | 'agendamento_cancelado';
 
 export interface CadastroCliente {
+  id?: number | null;
   nome?: string | null;
   email?: string | null;
+  /** Resumo legado (dados_cliente.nome_pet): "Thor, Mel". Prefira `pets`. */
   nome_pet?: string | null;
   raca_pet?: string | null;
   porte_pet?: string | null;
+  /** Pets ativos do tutor (public.pets). Ausente = cadastro antigo, cai no resumo. */
+  pets?: PetAssistente[];
+}
+
+export function petsDoCadastro(cadastro: CadastroCliente): PetAssistente[] {
+  if (Array.isArray(cadastro.pets)) return cadastro.pets;
+  const nomes = nomesDePets(cadastro.nome_pet);
+  return nomes.length === 1
+    ? [{ nome: nomes[0], raca: cadastro.raca_pet ?? null, porte: cadastro.porte_pet ?? null }]
+    : nomes.map((nome) => ({ nome }));
 }
 
 export interface ContextoFerramenta {
@@ -45,11 +58,13 @@ export function prepararChamadaAgenda(input: Record<string, unknown>, ctx: Conte
     return falha('funcao_invalida', { funcoes_validas: FUNCOES_AGENDA });
   }
   const telefone = ctx.sessionId.split('@')[0].replace(/\D/g, '');
+  const petsTutor = petsDoCadastro(ctx.cadastro);
+  const petsAgendamento = resolverPetsAgendamento(texto(input.nome_pet, 200), petsTutor);
   const contexto = {
     sessionId: ctx.sessionId,
     telefone,
     nomeCliente: texto(input.nome_cliente, 120) || ctx.cadastro.nome || '',
-    nomePet: texto(input.nome_pet, 200) || ctx.cadastro.nome_pet || '',
+    nomePet: petsAgendamento.ok ? petsAgendamento.nomePet : '',
     email: texto(input.email, 254) || ctx.cadastro.email || '',
     observacao: texto(input.observacao, 400),
   };
@@ -90,18 +105,35 @@ export function prepararChamadaAgenda(input: Record<string, unknown>, ctx: Conte
     return { ok: true, body: { acao: 'disponibilidade', ...comum, dataHora: inicioBruto || undefined }, tipo, regra };
   }
 
+  // Tutor com vários pets e nenhum citado: o modelo precisa perguntar para qual pet é.
+  if (funcao === 'agendar' && !petsAgendamento.ok) {
+    return falha('qual_pet', {
+      pets: petsAgendamento.pets,
+      mensagem: 'O tutor tem mais de um pet cadastrado. Pergunte para qual pet (ou quais) é o agendamento e informe nome_pet.',
+    });
+  }
+  const petsEnvolvidos = petsAgendamento.ok ? petsAgendamento.pets : [];
+  const todosCom = (campo: 'raca' | 'porte') => (petsEnvolvidos.length && petsEnvolvidos.every((p) => String(p[campo] ?? '').trim()) ? 'ok' : '');
+
   // Ações que alteram a agenda exigem e-mail válido quando o tipo o pede (convite do evento).
   const exigencias = camposFaltando(tipo, {
     email: contexto.email,
     nome_cliente: contexto.nomeCliente,
     nome_pet: contexto.nomePet,
-    raca_pet: ctx.cadastro.raca_pet,
-    porte_pet: ctx.cadastro.porte_pet,
+    raca_pet: todosCom('raca'),
+    porte_pet: todosCom('porte'),
     titulo: 'ok',
     descricao: 'ok',
   });
   if (funcao === 'agendar' && exigencias.length) {
-    return falha('campos_obrigatorios', { faltando: exigencias, mensagem: 'Pergunte ao cliente os dados que faltam (um por vez) e grave-os com grava_info antes de agendar.' });
+    const petsIncompletos = petsEnvolvidos
+      .filter((p) => (exigencias.includes('raca_pet') && !String(p.raca ?? '').trim()) || (exigencias.includes('porte_pet') && !String(p.porte ?? '').trim()))
+      .map((p) => p.nome);
+    return falha('campos_obrigatorios', {
+      faltando: exigencias,
+      ...(petsIncompletos.length ? { pets_sem_dados: petsIncompletos } : {}),
+      mensagem: 'Pergunte ao cliente os dados que faltam (um por vez) e grave-os com grava_info (com o nome_pet de cada pet) antes de agendar.',
+    });
   }
   if (tipo.campos_obrigatorios.includes('email') && !emailValido(contexto.email)) {
     return falha('email_invalido', { mensagem: MENSAGENS_AGENDA.emailInvalido });

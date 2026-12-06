@@ -38,6 +38,7 @@ Ivermectina;IverCanis;antiparasitario;oral;canina;;sim;0.2;IverCanis 3 mg
   assert.equal(enro.dose_padrao_mg_kg, 5.0);
   assert.equal(enro.icone_via, 'oral');
   assert.equal(enro.apresentacoes.length, 2);
+  assert.deepEqual(enro.especies_contraindicadas, []);
 
   const paracetamol = resultado.itens[1];
   assert.equal(paracetamol.especies_contraindicadas.includes('felina'), true);

@@ -132,7 +132,7 @@ await caso('catálogo de serviços: validações e exigência de tipo de agenda 
   await esperaErro(() => ins('chave, nome', `'cirurgia', 'Duplicada'`));
   const tipo = await comoAdmin(() => one(`insert into public.agenda_especialidades (chave, nome) values ('consulta', 'Consulta') returning id`));
   await ins('chave, nome, preco, quem_agenda, tipo_agenda_id', `'consulta', 'Consulta', 120, 'assistente', '${tipo.id}'`);
-  await comoAdmin(() => esperaErro(() => db.exec(`delete from public.agenda_especialidades where id = '${tipo.id}'`), 'violates foreign key'));
+  await comoAdmin(() => esperaErro(() => db.exec(`delete from public.agenda_especialidades where id = '${tipo.id}'`), 'foreign key constraint'));
   assert.ok((await one(`select count(*)::int n from public.agenda_config_auditoria where tabela = 'clinica_servicos'`)).n >= 2);
 });
 

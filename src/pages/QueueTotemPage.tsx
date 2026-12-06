@@ -5,11 +5,11 @@ import { useQuery } from '@tanstack/react-query';
 import { ArrowLeft, CheckCircle2, ChevronRight, MessageCircle, PawPrint, Printer } from 'lucide-react';
 import { toast } from 'sonner';
 import { supabase } from '@/integrations/supabase/client';
-import { useAuth } from '@/context/AuthContext';
+import { usePerfilFila } from '@/hooks/useFila';
 import { useFilaConfig } from '@/hooks/useFilaConfig';
 import { estiloMarca } from '@/lib/filaCores';
 import { imprimirCupom, ROTULO_PRIORIDADE_CUPOM } from '@/lib/filaCupom';
-import type { QueuePriority, QueueService } from '@/types/vetbotsModules';
+import type { QueuePriority, QueueService } from '@/types/fila';
 
 const db = supabase as never as { from: (table: string) => any; rpc: (fn: string, args?: Record<string, unknown>) => any };
 
@@ -48,7 +48,7 @@ function traduzirErroTotem(err: unknown): string {
  * Quem é da equipe também pode abrir esta tela para testar.
  */
 export default function QueueTotemPage() {
-  const { papel } = useAuth();
+  const { papel } = usePerfilFila();
   const { config, logoUrl } = useFilaConfig();
   const ehTotem = papel === 'totem';
 

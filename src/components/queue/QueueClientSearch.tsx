@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { Search, Loader2, User, Dog, Phone, X, CheckCircle2, UserPlus, Sparkles } from 'lucide-react';
-import { supabase } from '@/integrations/supabase/client';
+import { buscarTutoresEPets } from '@/services/pets';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -12,6 +12,8 @@ export interface ClientSearchResult {
   nome_pet: string | null;
   raca_pet: string | null;
   porte_pet: string | null;
+  /** Pets ativos do tutor (public.pets), um item por pet. */
+  pets?: Array<{ petName: string; petId: string; raca?: string }>;
 }
 
 export interface SelectedClientData {
@@ -80,21 +82,26 @@ export default function QueueClientSearch({
 
     setLoading(true);
     try {
-      // Busca simultânea por nome do tutor, telefone ou nome do pet
-      const { data, error } = await supabase
-        .from('dados_cliente')
-        .select('id, nome, telefone, nome_pet, raca_pet, porte_pet')
-        .or(`nome.ilike.%${clean}%,telefone.ilike.%${clean}%,nome_pet.ilike.%${clean}%`)
-        .order('id', { ascending: false })
-        .limit(10);
-
-      if (error) {
-        console.warn('Erro ao pesquisar clientes na fila:', error);
-        setResults([]);
-      } else {
-        setResults((data as ClientSearchResult[]) || []);
-        setIsOpen(true);
+      // RPC: uma linha por pet ativo; acha por tutor, telefone ou nome do pet.
+      const linhas = await buscarTutoresEPets(clean);
+      const porTutor = new Map<number, ClientSearchResult>();
+      for (const l of linhas) {
+        let tutor = porTutor.get(l.id);
+        if (!tutor) {
+          tutor = { id: l.id, nome: l.nome, telefone: l.telefone, nome_pet: null, raca_pet: null, porte_pet: null, pets: [] };
+          porTutor.set(l.id, tutor);
+        }
+        if (l.pet_id && l.nome_pet) {
+          tutor.pets!.push({ petName: l.nome_pet, petId: l.pet_id, raca: l.raca_pet || undefined });
+        }
       }
+      const agrupados = Array.from(porTutor.values()).slice(0, 10).map((t) => ({
+        ...t,
+        nome_pet: t.pets!.map((p) => p.petName).join(', ') || null,
+        raca_pet: t.pets!.length === 1 ? t.pets![0].raca ?? null : null,
+      }));
+      setResults(agrupados);
+      setIsOpen(true);
     } catch (err) {
       console.warn('Exceção ao buscar clientes:', err);
       setResults([]);
@@ -120,78 +127,24 @@ export default function QueueClientSearch({
   const handleSelectResult = async (item: ClientSearchResult) => {
     setCandidateTutor(item);
 
-    // Busca todos os registros vinculados ao mesmo tutor (por telefone ou nome) para listar múltiplos pets
-    try {
-      const tutorPhone = item.telefone ? item.telefone.replace(/\D/g, '') : '';
-      let filter = `nome.eq.${item.nome || ''}`;
-      if (tutorPhone && tutorPhone.length >= 8) {
-        filter = `telefone.ilike.%${tutorPhone.slice(-8)}%,nome.eq.${item.nome || ''}`;
-      }
+    // Os pets do tutor já vieram da busca (public.pets): 1 pet seleciona direto; vários abrem o seletor.
+    const petsList = item.pets ?? [];
+    setTutorPets(petsList);
 
-      const { data: siblings } = await supabase
-        .from('dados_cliente')
-        .select('id, nome_pet, raca_pet')
-        .or(filter);
-
-      const foundPetsMap = new Map<string, { petName: string; petId: string; raca?: string }>();
-
-      // Inclui o pet do próprio item se houver
-      if (item.nome_pet && item.nome_pet.trim()) {
-        foundPetsMap.set(item.nome_pet.trim().toLowerCase(), {
-          petName: item.nome_pet.trim(),
-          petId: String(item.id),
-          raca: item.raca_pet || undefined,
-        });
-      }
-
-      // Inclui pets dos irmãos
-      if (siblings && siblings.length > 0) {
-        siblings.forEach((s) => {
-          if (s.nome_pet && s.nome_pet.trim()) {
-            const key = s.nome_pet.trim().toLowerCase();
-            if (!foundPetsMap.has(key)) {
-              foundPetsMap.set(key, {
-                petName: s.nome_pet.trim(),
-                petId: String(s.id),
-                raca: s.raca_pet || undefined,
-              });
-            }
-          }
-        });
-      }
-
-      const petsList = Array.from(foundPetsMap.values());
-      setTutorPets(petsList);
-
-      // Se houver apenas 1 pet ou nenhum, finaliza a seleção direto
-      if (petsList.length <= 1) {
-        const petToUse = petsList[0] || { petName: item.nome_pet || '', petId: String(item.id) };
-        onSelectClient({
-          clienteId: item.id,
-          tutorName: item.nome || 'Cliente',
-          petName: petToUse.petName,
-          petId: petToUse.petId,
-          phone: item.telefone,
-        });
-        setIsOpen(false);
-        setCandidateTutor(null);
-        setQuery('');
-      } else {
-        // Mostra o seletor de múltiplos pets do tutor
-        setIsOpen(true);
-      }
-    } catch (err) {
-      console.warn('Erro ao buscar pets vinculados:', err);
+    if (petsList.length <= 1) {
+      const petToUse = petsList[0];
       onSelectClient({
         clienteId: item.id,
         tutorName: item.nome || 'Cliente',
-        petName: item.nome_pet || '',
-        petId: String(item.id),
+        petName: petToUse?.petName || '',
+        petId: petToUse?.petId,
         phone: item.telefone,
       });
       setIsOpen(false);
       setCandidateTutor(null);
       setQuery('');
+    } else {
+      setIsOpen(true);
     }
   };
 
@@ -350,7 +303,7 @@ export default function QueueClientSearch({
           ) : results.length > 0 ? (
             <div className="divide-y divide-border/40">
               <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-muted-foreground font-medium">
-                Cadastros Encontrados no C.V.I.
+                Cadastros encontrados
               </div>
               {results.map((r) => (
                 <button

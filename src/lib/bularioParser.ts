@@ -191,9 +191,9 @@ export function normalizarApresentacoes(valor: any, nomePadrao = ''): Apresentac
 /**
  * Converte espécies permitidas em array normalizado ('canina', 'felina', 'silvestre').
  */
-function normalizarEspecies(valor: any): EspeciePaciente[] {
+function normalizarEspecies(valor: any, padraoVazio: EspeciePaciente[] = ['canina', 'felina']): EspeciePaciente[] {
   const lista = parseListaTexto(valor);
-  if (lista.length === 0) return ['canina', 'felina'];
+  if (lista.length === 0) return [...padraoVazio];
 
   const permitidas = new Set<EspeciePaciente>();
   for (const item of lista) {
@@ -210,7 +210,7 @@ function normalizarEspecies(valor: any): EspeciePaciente[] {
     }
   }
 
-  return permitidas.size > 0 ? Array.from(permitidas) : ['canina', 'felina'];
+  return permitidas.size > 0 ? Array.from(permitidas) : [...padraoVazio];
 }
 
 /**
@@ -256,8 +256,14 @@ export function parseLinhaParaRegra(
   else if (viaRaw.includes('inj') || viaRaw.includes('sc') || viaRaw.includes('im') || viaRaw.includes('iv')) iconeVia = 'injetavel';
   else if (viaRaw.includes('inal')) iconeVia = 'inalatoria';
 
-  const especiesPermitidas = normalizarEspecies(getValor('especies_permitidas', 'especies', 'animais', 'indicacao_especie'));
-  const especiesContraindicadas = normalizarEspecies(getValor('especies_contraindicadas', 'contraindicacoes', 'toxico_para'));
+  const especiesPermitidas = normalizarEspecies(
+    getValor('especies_permitidas', 'especies', 'animais', 'indicacao_especie'),
+    ['canina', 'felina']
+  );
+  const especiesContraindicadas = normalizarEspecies(
+    getValor('especies_contraindicadas', 'contraindicacoes', 'toxico_para'),
+    []
+  );
 
   const dosePadrao = parseNumero(getValor('dose_padrao_mg_kg', 'dose_padrao', 'dose_mg_kg', 'dose'), 1.0);
   const doseMin = parseNumero(getValor('dose_min_mg_kg', 'dose_min', 'dose_minima'), dosePadrao);

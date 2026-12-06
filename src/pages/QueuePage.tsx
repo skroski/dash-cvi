@@ -1,4 +1,7 @@
-import { FormEvent, useMemo, useState, useEffect } from 'react';
+import { FormEvent, useMemo, useState, useEffect, type ReactNode } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { supabase } from '@/integrations/supabase/client';
+import { cn } from '@/lib/utils';
 import {
   Plus,
   Tv,
@@ -23,23 +26,36 @@ import {
   Smartphone,
   Share2,
   ExternalLink,
+  Search,
+  Filter,
+  ArrowRightLeft,
+  UserX,
+  XCircle,
+  Sparkles,
+  BarChart3,
+  Calendar,
+  CalendarClock,
+  CalendarDays,
+  Dog,
+  User,
+  RefreshCw,
   Printer,
   MessageCircle,
   Sliders,
   Smartphone as SmartphoneIcon,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
-import PageContainer from '@/components/layout/PageContainer';
-import PageHeader from '@/components/shared/PageHeader';
-import StatCard from '@/components/shared/StatCard';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
   DialogTrigger,
@@ -67,16 +83,20 @@ import QueueClientSearch, { type SelectedClientData } from '@/components/queue/Q
 import QueueConfigDialog from '@/components/queue/QueueConfigDialog';
 import { useFilaConfig } from '@/hooks/useFilaConfig';
 import { imprimirCupom, ROTULO_PRIORIDADE_CUPOM } from '@/lib/filaCupom';
-import { useQueue } from '@/hooks/useVetbotsModules';
+import { useQueue } from '@/hooks/useFila';
 import {
   QUEUE_ORIGIN_LABEL,
   QUEUE_PRIORITY_LABEL,
   QUEUE_STATUS_LABEL,
   type QueueItem,
+  type QueueOrigin,
   type QueuePriority,
   type QueueRoom,
   type QueueService,
-} from '@/types/vetbotsModules';
+} from '@/types/fila';
+import QueueEditDialog from '@/components/queue/QueueEditDialog';
+import QueueMetricsTab from '@/components/queue/QueueMetricsTab';
+import QueueTransferDialog from '@/components/queue/QueueTransferDialog';
 
 const PRIORITY_ORDER: Record<QueuePriority, number> = {
   emergencia: 0,
@@ -84,14 +104,148 @@ const PRIORITY_ORDER: Record<QueuePriority, number> = {
   normal: 2,
 };
 
+function formatarHora(dataIso?: string | null): string {
+  if (!dataIso) return '';
+  try {
+    return new Intl.DateTimeFormat('pt-BR', {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'America/Sao_Paulo',
+    }).format(new Date(dataIso));
+  } catch {
+    return '';
+  }
+}
+
+function calculaMinutosEspera(chegadaIso: string): number {
+  const diffMs = Date.now() - new Date(chegadaIso).getTime();
+  return Math.max(0, Math.floor(diffMs / 60000));
+}
+
 function tempoDecorrido(dataIso: string): string {
-  const diffMs = Date.now() - new Date(dataIso).getTime();
-  const mins = Math.max(0, Math.floor(diffMs / 60000));
+  const mins = calculaMinutosEspera(dataIso);
   if (mins < 1) return 'agora';
   if (mins === 1) return 'há 1 min';
   if (mins < 60) return `há ${mins} min`;
   const horas = Math.floor(mins / 60);
   return `há ${horas}h ${mins % 60}m`;
+}
+
+interface GoogleEventoHoje {
+  id: string;
+  summary: string;
+  start_time: string;
+  end_time: string;
+  pet_name: string | null;
+  owner_name: string | null;
+  phone: string | null;
+  service: string | null;
+  calendar_name: string | null;
+  status: string | null;
+}
+
+function formatarHoraEvento(iso: string): string {
+  try {
+    return new Date(iso).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '--:--';
+  }
+}
+
+function formatarTelefoneEvento(raw?: string | null): string {
+  if (!raw) return '';
+  const d = raw.replace(/\D/g, '');
+  if (d.length === 11) return `(${d.slice(0, 2)}) ${d.slice(2, 7)}-${d.slice(7)}`;
+  if (d.length === 10) return `(${d.slice(0, 2)}) ${d.slice(2, 6)}-${d.slice(6)}`;
+  return raw;
+}
+
+/** Ignora eventos de Bloqueio e Almoço vindos do Google Agenda para não irem à fila. */
+function isEventoBloqueioOuAlmoco(
+  evento: Pick<GoogleEventoHoje, 'summary' | 'service' | 'owner_name' | 'pet_name'>
+): boolean {
+  for (const texto of [evento.summary, evento.service, evento.owner_name, evento.pet_name]) {
+    if (!texto) continue;
+    const norm = texto.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    if (/almoco|bloquei[oa]s?/.test(norm)) return true;
+  }
+  return false;
+}
+
+function chaveOcultosGoogleHoje(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `fila_google_ocultos_${y}-${m}-${day}`;
+}
+
+function lerOcultosGoogleHoje(): string[] {
+  try {
+    const raw = localStorage.getItem(chaveOcultosGoogleHoje());
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function salvarOcultosGoogleHoje(ids: string[]): void {
+  try {
+    localStorage.setItem(chaveOcultosGoogleHoje(), JSON.stringify(ids));
+  } catch {
+    /* sem localStorage */
+  }
+}
+
+interface GoogleCheckinPrefill {
+  serviceId?: string;
+  tutorName: string;
+  petName: string;
+  phone: string;
+  motivoResumido?: string;
+  origin: QueueOrigin;
+}
+
+/**
+ * Procura na fila o paciente do agendamento (telefone, ou pet + tutor), para mostrar "Na fila".
+ * Considera apenas senhas ativas ou finalizadas hoje (nunca canceladas, ausentes ou de dias anteriores).
+ */
+function encontrarItemNaFila(evento: GoogleEventoHoje, itens: QueueItem[]): QueueItem | undefined {
+  const fone = evento.phone ? evento.phone.replace(/\D/g, '') : '';
+  const pet = (evento.pet_name || '').trim().toLowerCase();
+  const tutor = (evento.owner_name || evento.summary || '').trim().toLowerCase();
+  const hojeStr = new Date().toDateString();
+
+  const elegiveis = itens
+    .filter(
+      (item) =>
+        ['aguardando', 'chamado', 'em_atendimento'].includes(item.status) ||
+        (item.status === 'finalizado' && new Date(item.arrivedAt).toDateString() === hojeStr)
+    )
+    .sort((a, b) => {
+      const aAtivo = ['aguardando', 'chamado', 'em_atendimento'].includes(a.status) ? 0 : 1;
+      const bAtivo = ['aguardando', 'chamado', 'em_atendimento'].includes(b.status) ? 0 : 1;
+      return aAtivo - bAtivo;
+    });
+
+  return elegiveis.find((item) => {
+    if (fone.length >= 8 && item.phone) {
+      const f = item.phone.replace(/\D/g, '');
+      if (f.endsWith(fone.slice(-8)) || fone.endsWith(f.slice(-8))) return true;
+    }
+    const ip = (item.petName || '').trim().toLowerCase();
+    const it = (item.tutorName || '').trim().toLowerCase();
+    return !!(pet && ip && (pet.includes(ip) || ip.includes(pet)) && tutor && it && (tutor.includes(it) || it.includes(tutor)));
+  });
+}
+
+function lerImprimirBalcaoSeguro(): boolean {
+  try {
+    return localStorage.getItem('fila_imprimir_balcao') === 'true';
+  } catch {
+    return false;
+  }
 }
 
 function traduzirErro(err: unknown): string {
@@ -137,16 +291,108 @@ export default function QueuePage() {
     toggleRoom,
     deleteRoom,
     changeRoom,
+    transferItem,
+    updateItem,
+    deleteItem,
   } = useQueue();
 
   const { config: filaConfig, logoUrl } = useFilaConfig();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [ajustesOpen, setAjustesOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<'ativos' | 'historico'>('ativos');
+  const [activeTab, setActiveTab] = useState<'ativos' | 'agendados' | 'historico' | 'indicadores'>('ativos');
+  const queryClient = useQueryClient();
+  const [sincronizandoGoogle, setSincronizandoGoogle] = useState(false);
+  const [buscaGoogle, setBuscaGoogle] = useState('');
+  const [ocultosGoogleIds, setOcultosGoogleIds] = useState<string[]>(lerOcultosGoogleHoje);
+  const [mostrarOcultosGoogle, setMostrarOcultosGoogle] = useState(false);
+  const [googleCheckinPrefill, setGoogleCheckinPrefill] = useState<GoogleCheckinPrefill | null>(null);
+
+  // Agendamentos de hoje espelhados do Google Agenda (leitura leve; atualiza por realtime; sem Bloqueio/Almoço).
+  const {
+    data: googleEventosHoje = [],
+    isFetching: isFetchingGoogle,
+    refetch: recarregarGoogle,
+  } = useQuery({
+    queryKey: ['queue-google-events-today'],
+    queryFn: async () => {
+      const inicio = new Date();
+      inicio.setHours(0, 0, 0, 0);
+      const fim = new Date();
+      fim.setHours(23, 59, 59, 999);
+      const { data, error } = await (supabase as never as { from: (t: string) => any }) // eslint-disable-line @typescript-eslint/no-explicit-any
+        .from('google_eventos_sincronizados')
+        .select('id, summary, start_time, end_time, pet_name, owner_name, phone, service, calendar_name, status')
+        .gte('start_time', inicio.toISOString())
+        .lte('start_time', fim.toISOString())
+        .neq('status', 'cancelled')
+        .not('summary', 'ilike', '%bloqueio%')
+        .not('summary', 'ilike', '%almoço%')
+        .not('summary', 'ilike', '%almoco%')
+        .order('start_time', { ascending: true });
+      if (error) return [];
+      return ((data || []) as GoogleEventoHoje[]).filter((e) => !isEventoBloqueioOuAlmoco(e));
+    },
+    refetchInterval: 60000,
+    refetchOnWindowFocus: false,
+  });
+
+  useEffect(() => {
+    const channel = supabase
+      .channel('queue-google-events')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'google_eventos_sincronizados' }, () => {
+        queryClient.invalidateQueries({ queryKey: ['queue-google-events-today'] });
+      })
+      .subscribe();
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [queryClient]);
+
+  const handleSyncGoogle = async () => {
+    setSincronizandoGoogle(true);
+    try {
+      let { data, error } = await supabase.functions.invoke('sync-google-calendar', {
+        body: { action: 'sync', source: 'painel' },
+      });
+      if (error && /404|not found|FunctionsHttpError/i.test(error.message || '')) {
+        const fb = await supabase.functions.invoke('google-calendar-sync', {
+          body: { action: 'sync', source: 'painel' },
+        });
+        data = fb.data;
+        error = fb.error;
+      }
+      if (error || (data && data.success === false)) {
+        throw new Error(data?.error || error?.message || 'Google Agenda não configurada neste painel.');
+      }
+      toast.success('Google Agenda sincronizada.');
+      await recarregarGoogle();
+    } catch (err) {
+      toast.error(traduzirErro(err));
+    } finally {
+      setSincronizandoGoogle(false);
+    }
+  };
+
+  // Filtros da Visão da Recepção
+  const [filterSearch, setFilterSearch] = useState('');
+  const [filterService, setFilterService] = useState('all');
+  const [filterRoom, setFilterRoom] = useState('all');
+  const [filterPriority, setFilterPriority] = useState('all');
+  const [waitTimeThreshold, setWaitTimeThreshold] = useState<number>(30);
+
+  // Diálogo de transferência
+  const [transferDialogOpen, setTransferDialogOpen] = useState(false);
+  const [itemToTransfer, setItemToTransfer] = useState<QueueItem | null>(null);
+
+  // Diálogo de edição manual e confirmação de remoção da fila
+  const [editDialogOpen, setEditDialogOpen] = useState(false);
+  const [itemToEdit, setItemToEdit] = useState<QueueItem | null>(null);
+  const [itemToDelete, setItemToDelete] = useState<QueueItem | null>(null);
+  const [deletingItem, setDeletingItem] = useState(false);
 
   // Sala padrão selecionada pelo usuário para chamadas rápidas
   const [currentRoomId, setCurrentRoomId] = useState<string>(() => {
-    return localStorage.getItem('cvi_queue_room_id') || '';
+    return localStorage.getItem('fila_queue_room_id') || '';
   });
 
   const allRooms = useMemo(() => rooms.data || [], [rooms.data]);
@@ -162,14 +408,14 @@ export default function QueuePage() {
       if (!exists) {
         const first = activeRooms[0].id;
         setCurrentRoomId(first);
-        localStorage.setItem('cvi_queue_room_id', first);
+        localStorage.setItem('fila_queue_room_id', first);
       }
     }
   }, [activeRooms, currentRoomId]);
 
   const handleRoomChange = (roomId: string) => {
     setCurrentRoomId(roomId);
-    localStorage.setItem('cvi_queue_room_id', roomId);
+    localStorage.setItem('fila_queue_room_id', roomId);
     const roomName = activeRooms.find((r) => r.id === roomId)?.name;
     if (roomName) {
       toast.info(`Sala padrão definida: ${roomName}`);
@@ -197,7 +443,7 @@ export default function QueuePage() {
     [allItems]
   );
 
-  // Próximos da fila ordenados por prioridade e chegada
+  // Próximos da fila ordenados por prioridade (Urgente > Preferencial > Normal) e chegada
   const waitingItems = useMemo(
     () =>
       activeItems
@@ -209,6 +455,37 @@ export default function QueuePage() {
         ),
     [activeItems]
   );
+
+  // Fila ativa com filtros da recepção aplicados
+  const filteredActiveItems = useMemo(() => {
+    return activeItems.filter((item) => {
+      if (filterService !== 'all' && item.serviceId !== filterService) return false;
+      if (filterRoom !== 'all' && item.roomId !== filterRoom) return false;
+      if (filterPriority !== 'all' && item.priority !== filterPriority) return false;
+      if (filterSearch.trim()) {
+        const q = filterSearch.toLowerCase().trim();
+        const matchesTicket = item.ticket.toLowerCase().includes(q);
+        const matchesTutor = item.tutorName.toLowerCase().includes(q);
+        const matchesPet = (item.petName || '').toLowerCase().includes(q);
+        const matchesMotivo = (item.motivoResumido || '').toLowerCase().includes(q);
+        if (!matchesTicket && !matchesTutor && !matchesPet && !matchesMotivo) return false;
+      }
+      return true;
+    });
+  }, [activeItems, filterService, filterRoom, filterPriority, filterSearch]);
+
+  const hasActiveFilters =
+    filterSearch.trim() !== '' ||
+    filterService !== 'all' ||
+    filterRoom !== 'all' ||
+    filterPriority !== 'all';
+
+  const handleClearFilters = () => {
+    setFilterSearch('');
+    setFilterService('all');
+    setFilterRoom('all');
+    setFilterPriority('all');
+  };
 
   const runAction = async (id: string, action: string, targetRoomId?: string | null) => {
     try {
@@ -223,13 +500,45 @@ export default function QueuePage() {
       } else if (action === 'finalizar') {
         toast.success('Atendimento finalizado com sucesso');
       } else if (action === 'ausente') {
-        toast.info('Paciente marcado como ausente');
+        toast.info('Paciente marcado como não compareceu');
       } else if (action === 'retornar') {
         toast.success('Paciente retornou para a fila de espera');
       } else if (action === 'cancelar') {
         toast.info('Atendimento cancelado');
       }
     } catch (err: unknown) {
+      toast.error(traduzirErro(err));
+    }
+  };
+
+  // Chamar o próximo da fila (mais urgente / mais antigo aguardando)
+  const handleCallNext = async () => {
+    if (waitingItems.length === 0) {
+      toast.info('Nenhum paciente aguardando na fila.');
+      return;
+    }
+    const nextItem = waitingItems[0];
+    const targetRoom = currentRoomId || activeRooms[0]?.id || null;
+    await runAction(nextItem.id, 'chamar', targetRoom);
+  };
+
+  const handleOpenTransfer = (item: QueueItem) => {
+    setItemToTransfer(item);
+    setTransferDialogOpen(true);
+  };
+
+  const handleConfirmTransfer = async (data: {
+    itemId: string;
+    newRoomId?: string | null;
+    newServiceId?: string | null;
+    reason?: string | null;
+  }) => {
+    try {
+      await transferItem.mutateAsync(data);
+      toast.success('Atendimento transferido com sucesso!', {
+        description: 'Horário original de chegada preservado no histórico.',
+      });
+    } catch (err) {
       toast.error(traduzirErro(err));
     }
   };
@@ -241,6 +550,45 @@ export default function QueuePage() {
       toast.success(`Paciente transferido para ${roomName}`);
     } catch (err: unknown) {
       toast.error(traduzirErro(err));
+    }
+  };
+
+  const handleOpenEdit = (item: QueueItem) => {
+    setItemToEdit(item);
+    setEditDialogOpen(true);
+  };
+
+  const handleSaveEditItem = async (data: {
+    id: string;
+    serviceId: string;
+    tutorName: string;
+    petName?: string | null;
+    veterinarianName?: string | null;
+    priority: QueuePriority;
+    motivoResumido?: string | null;
+    roomId?: string | null;
+    phone?: string | null;
+  }) => {
+    try {
+      const updated = await updateItem.mutateAsync(data);
+      toast.success(`Atendimento ${updated.ticket} alterado!`);
+    } catch (err: unknown) {
+      toast.error(traduzirErro(err));
+      throw err;
+    }
+  };
+
+  const handleConfirmDeleteItem = async () => {
+    if (!itemToDelete) return;
+    try {
+      setDeletingItem(true);
+      await deleteItem.mutateAsync(itemToDelete.id);
+      toast.success(`Senha ${itemToDelete.ticket} removida da fila.`);
+      setItemToDelete(null);
+    } catch (err: unknown) {
+      toast.error(traduzirErro(err));
+    } finally {
+      setDeletingItem(false);
     }
   };
 
@@ -262,18 +610,129 @@ export default function QueuePage() {
     });
   };
 
+  const resolverServicoDoEvento = (evento: GoogleEventoHoje): QueueService | undefined => {
+    const texto = `${evento.service || ''} ${evento.summary} ${evento.calendar_name || ''}`.toLowerCase();
+    return (
+      activeServices.find((s) => texto.includes((s.name || '').toLowerCase())) ||
+      activeServices.find((s) => (s.name || '').toLowerCase().includes('consulta')) ||
+      activeServices[0]
+    );
+  };
+
+  const handleQuickCheckinDoGoogle = async (evento: GoogleEventoHoje) => {
+    const servico = resolverServicoDoEvento(evento);
+    if (!servico) {
+      toast.error('Nenhum tipo de atendimento ativo encontrado.');
+      return;
+    }
+    const tutorNome = (evento.owner_name || evento.summary || '').trim();
+    const petNome = (evento.pet_name || '').trim();
+    const telefone = evento.phone ? evento.phone.replace(/\D/g, '') : null;
+    try {
+      const item = await createItem.mutateAsync({
+        serviceId: servico.id,
+        tutorName: tutorNome,
+        petName: petNome,
+        phone: telefone,
+        motivoResumido: evento.service || null,
+        priority: 'normal',
+        origin: 'agenda',
+      });
+      if (lerImprimirBalcaoSeguro()) imprimirSenha(item);
+      toast.success(
+        item.phone && filaConfig.whatsappAtivo
+          ? `Senha ${item.ticket} gerada para ${petNome || tutorNome}. O tutor será avisado no WhatsApp.`
+          : `Senha ${item.ticket} gerada via Google Agenda!`
+      );
+    } catch (err) {
+      toast.error(traduzirErro(err));
+    }
+  };
+
+  const handleOpenManualCheckinDoGoogle = (evento: GoogleEventoHoje) => {
+    const servico = resolverServicoDoEvento(evento);
+    setGoogleCheckinPrefill({
+      serviceId: servico?.id,
+      tutorName: (evento.owner_name || evento.summary || '').trim(),
+      petName: (evento.pet_name || '').trim(),
+      phone: evento.phone ? evento.phone.replace(/\D/g, '') : '',
+      motivoResumido: evento.service || '',
+      origin: 'agenda',
+    });
+  };
+
+  const handleOcultarEventoGoogle = (eventoId: string) => {
+    const atualizados = Array.from(new Set([...ocultosGoogleIds, eventoId]));
+    setOcultosGoogleIds(atualizados);
+    salvarOcultosGoogleHoje(atualizados);
+    toast.info('Agendamento removido da lista de check-in de hoje.');
+  };
+
+  const handleRestaurarEventoGoogle = (eventoId: string) => {
+    const atualizados = ocultosGoogleIds.filter((id) => id !== eventoId);
+    setOcultosGoogleIds(atualizados);
+    salvarOcultosGoogleHoje(atualizados);
+  };
+
+  const ocultosGoogleSet = useMemo(() => new Set(ocultosGoogleIds), [ocultosGoogleIds]);
+
+  const googleEventosVisiveis = useMemo(
+    () => googleEventosHoje.filter((e) => !ocultosGoogleSet.has(e.id)),
+    [googleEventosHoje, ocultosGoogleSet]
+  );
+
+  const qtdOcultosGoogleHoje = useMemo(
+    () => googleEventosHoje.filter((e) => ocultosGoogleSet.has(e.id)).length,
+    [googleEventosHoje, ocultosGoogleSet]
+  );
+
+  const googleEventosFiltrados = useMemo(() => {
+    const base = mostrarOcultosGoogle ? googleEventosHoje : googleEventosVisiveis;
+    const termo = buscaGoogle.trim().toLowerCase();
+    if (!termo) return base;
+    return base.filter((e) =>
+      [e.pet_name, e.owner_name || e.summary, (e.phone || '').replace(/\D/g, ''), e.service || e.calendar_name]
+        .some((v) => (v || '').toLowerCase().includes(termo))
+    );
+  }, [googleEventosHoje, googleEventosVisiveis, mostrarOcultosGoogle, buscaGoogle]);
+
   const hoje = new Date().toDateString();
   const finalizadosHoje = historyItems.filter(
     (i) => i.status === 'finalizado' && i.finishedAt && new Date(i.finishedAt).toDateString() === hoje
   ).length;
 
   return (
-    <PageContainer>
-      <PageHeader
-        title="Fila presencial"
-        description="Organize a chegada, chamada nos consultórios e o fluxo de atendimento em tempo real."
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
+    <div className="h-full overflow-y-auto">
+      <div className="mx-auto w-full max-w-screen-2xl p-4 md:p-6">
+      <div data-tour="queue-header" className="mb-6 flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-2xl font-bold tracking-tight">Fila presencial</h2>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Organize a recepção, chamada nos consultórios e o fluxo de atendimento em tempo real.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2" data-tour="queue-links">
+            {/* Botão de Chamar Próximo */}
+            <Button
+              size="sm"
+              className="h-9 gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium shadow-sm"
+              onClick={handleCallNext}
+              disabled={waitingItems.length === 0}
+              title={
+                waitingItems.length > 0
+                  ? `Chamar próximo (${waitingItems[0].ticket}) para ${currentRoomName || 'minha sala'}`
+                  : 'Nenhum paciente aguardando'
+              }
+            >
+              <Megaphone className="h-4 w-4" />
+              <span>Chamar Próximo</span>
+              {waitingItems.length > 0 && (
+                <Badge variant="secondary" className="ml-1 h-5 px-1.5 text-[10px] bg-white/20 text-white font-mono">
+                  {waitingItems[0].ticket}
+                </Badge>
+              )}
+            </Button>
+
             {/* Seletor rápido de Minha Sala */}
             {activeRooms.length === 0 ? (
               <Button
@@ -309,9 +768,9 @@ export default function QueuePage() {
               </div>
             )}
 
-            <Button asChild variant="outline" size="sm">
+            <Button asChild variant="outline" size="sm" className="h-9">
               <Link to="/tv" target="_blank" rel="noopener noreferrer">
-                <Tv className="mr-1.5 h-4 w-4" />
+                <Tv className="mr-1.5 h-4 w-4 text-primary" />
                 Painel TV
               </Link>
             </Button>
@@ -334,7 +793,7 @@ export default function QueuePage() {
                   asChild
                   variant="outline"
                   size="sm"
-                  className="gap-1.5 text-xs text-emerald-700 dark:text-emerald-300 border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20"
+                  className="h-9 gap-1.5 text-xs text-emerald-700 dark:text-emerald-300 border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20"
                 >
                   <Link
                     to={`/chamar?sala=${currentRoomId}`}
@@ -343,7 +802,7 @@ export default function QueuePage() {
                     title="Abrir chamador do consultório no celular ou desktop"
                   >
                     <Smartphone className="h-4 w-4" />
-                    <span>Chamador da Sala</span>
+                    <span className="hidden sm:inline">Chamador da Sala</span>
                   </Link>
                 </Button>
 
@@ -398,8 +857,11 @@ export default function QueuePage() {
 
             <NewQueueItem
               services={activeServices}
+              rooms={activeRooms}
               whatsappAtivo={filaConfig.whatsappAtivo}
               onOpenSettings={() => setSettingsOpen(true)}
+              prefill={googleCheckinPrefill}
+              onClearPrefill={() => setGoogleCheckinPrefill(null)}
               onCreate={async ({ imprimir, ...dados }) => {
                 try {
                   const item = await createItem.mutateAsync(dados);
@@ -416,206 +878,633 @@ export default function QueuePage() {
             />
 
             <QueueConfigDialog open={ajustesOpen} onOpenChange={setAjustesOpen} />
-          </div>
-        }
+        </div>
+      </div>
+
+      {/* Diálogo de Transferência de Fila/Sala */}
+      <QueueTransferDialog
+        open={transferDialogOpen}
+        onOpenChange={setTransferDialogOpen}
+        item={itemToTransfer}
+        services={allServices}
+        rooms={allRooms}
+        onConfirmTransfer={handleConfirmTransfer}
       />
 
-      {/* Cards de Métricas */}
+      {/* Diálogo de Edição Manual de Item da Fila */}
+      <QueueEditDialog
+        open={editDialogOpen}
+        onOpenChange={setEditDialogOpen}
+        item={itemToEdit}
+        services={allServices}
+        rooms={allRooms}
+        onSave={handleSaveEditItem}
+      />
+
+      {/* Diálogo de Confirmação de Remoção da Fila */}
+      <Dialog open={!!itemToDelete} onOpenChange={(o) => !o && !deletingItem && setItemToDelete(null)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base">
+              <Trash2 className="h-4 w-4 text-destructive" />
+              Remover senha {itemToDelete?.ticket} da fila?
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              Esta ação remove permanentemente o atendimento de{' '}
+              <strong className="text-foreground">{itemToDelete?.petName || itemToDelete?.tutorName}</strong> da fila.
+              {itemToDelete?.origin === 'agenda'
+                ? ' Como veio do Google Agenda, o agendamento voltará a ficar disponível na aba Agendados para novo check-in.'
+                : ''}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setItemToDelete(null)}
+              disabled={deletingItem}
+            >
+              Cancelar
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              onClick={handleConfirmDeleteItem}
+              disabled={deletingItem}
+            >
+              {deletingItem ? 'Removendo...' : 'Remover da fila'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Cards de Métricas e Visão Geral */}
       <div className="mb-6 grid gap-3 sm:grid-cols-4">
-        <StatCard
-          title="Aguardando"
-          value={waitingItems.length}
-          icon={<Hourglass />}
-          tone="warning"
-        />
-        <StatCard
-          title="Chamados"
-          value={activeItems.filter((i) => i.status === 'chamado').length}
-          icon={<Megaphone />}
-        />
-        <StatCard
-          title="Em atendimento"
-          value={activeItems.filter((i) => i.status === 'em_atendimento').length}
-          icon={<Stethoscope />}
-          tone="success"
-        />
-        <StatCard
-          title="Finalizados hoje"
-          value={finalizadosHoje}
-          icon={<CheckCircle2 />}
-        />
+        <FilaStatCard title="Aguardando" value={waitingItems.length} icon={<Hourglass className="h-5 w-5" />} tone="warning" />
+        <FilaStatCard title="Chamados" value={activeItems.filter((i) => i.status === 'chamado').length} icon={<Megaphone className="h-5 w-5" />} />
+        <FilaStatCard title="Em atendimento" value={activeItems.filter((i) => i.status === 'em_atendimento').length} icon={<Stethoscope className="h-5 w-5" />} tone="success" />
+        <FilaStatCard title="Finalizados hoje" value={finalizadosHoje} icon={<CheckCircle2 className="h-5 w-5" />} />
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-[1.3fr_.7fr]">
-        {/* Painel Principal com Abas */}
-        <Card className="shadow-sm">
-          <div className="border-b px-4 pt-3">
+      {activeTab === 'indicadores' ? (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between border-b pb-2">
             <Tabs
               value={activeTab}
-              onValueChange={(v) => setActiveTab(v as 'ativos' | 'historico')}
+              onValueChange={(v) => setActiveTab(v as 'ativos' | 'agendados' | 'historico' | 'indicadores')}
             >
-              <div className="flex items-center justify-between">
-                <TabsList className="grid w-64 grid-cols-2">
-                  <TabsTrigger value="ativos" className="text-xs">
-                    Fila Ativa ({activeItems.length})
+              <TabsList className="grid w-full sm:w-[560px] grid-cols-4">
+                <TabsTrigger value="ativos" className="text-xs">
+                  Fila Ativa ({activeItems.length})
+                </TabsTrigger>
+                <TabsTrigger value="agendados" className="text-xs flex items-center gap-1.5">
+                    <CalendarClock className="h-3.5 w-3.5" />
+                    Agendados ({googleEventosVisiveis.length})
                   </TabsTrigger>
                   <TabsTrigger value="historico" className="text-xs">
-                    Histórico ({historyItems.length})
-                  </TabsTrigger>
-                </TabsList>
-
-                {activeTab === 'ativos' && activeRooms.length === 0 && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="text-xs text-amber-600 hover:text-amber-700 dark:text-amber-400"
-                    onClick={() => setSettingsOpen(true)}
-                  >
-                    <AlertTriangle className="mr-1 h-3.5 w-3.5" />
-                    Nenhuma sala cadastrada
-                  </Button>
-                )}
-              </div>
+                  Histórico ({historyItems.length})
+                </TabsTrigger>
+                <TabsTrigger value="indicadores" className="text-xs">
+                  Indicadores
+                </TabsTrigger>
+              </TabsList>
             </Tabs>
           </div>
+          <QueueMetricsTab items={allItems} services={allServices} rooms={allRooms} />
+        </div>
+      ) : (
+        <div className="grid gap-4 lg:grid-cols-[1.3fr_.7fr]">
+          {/* Painel Principal com Abas */}
+          <Card className="shadow-sm" data-tour="queue-board">
+            <div className="border-b px-4 pt-3">
+              <Tabs
+                value={activeTab}
+                onValueChange={(v) => setActiveTab(v as 'ativos' | 'agendados' | 'historico' | 'indicadores')}
+              >
+                <div className="flex items-center justify-between">
+                  <TabsList className="grid w-full sm:w-[560px] grid-cols-4">
+                    <TabsTrigger value="ativos" className="text-xs">
+                      Fila Ativa ({activeItems.length})
+                    </TabsTrigger>
+                    <TabsTrigger value="agendados" className="text-xs flex items-center gap-1.5">
+                    <CalendarClock className="h-3.5 w-3.5" />
+                    Agendados ({googleEventosVisiveis.length})
+                  </TabsTrigger>
+                  <TabsTrigger value="historico" className="text-xs">
+                      Histórico ({historyItems.length})
+                    </TabsTrigger>
+                    <TabsTrigger value="indicadores" className="text-xs">
+                      Indicadores
+                    </TabsTrigger>
+                  </TabsList>
 
-          <CardContent className="p-0">
-            {activeTab === 'ativos' ? (
-              <div className="divide-y">
-                {activeItems.length === 0 ? (
-                  <div className="p-12 text-center">
-                    <Hourglass className="mx-auto h-8 w-8 text-muted-foreground/50" />
-                    <p className="mt-2 text-sm font-medium">Fila vazia no momento</p>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      Clique em &quot;Adicionar à fila&quot; para gerar a senha de um paciente.
-                    </p>
-                  </div>
-                ) : (
-                  activeItems.map((item) => (
-                    <QueueItemRow
-                      key={item.id}
-                      item={item}
-                      services={allServices}
-                      allRooms={allRooms}
-                      activeRooms={activeRooms}
-                      currentRoomId={currentRoomId}
-                      currentRoomName={currentRoomName}
-                      onAction={runAction}
-                      onTransferRoom={handleTransferRoom}
-                      onPrint={imprimirSenha}
-                    />
-                  ))
-                )}
-              </div>
-            ) : (
-              <div className="divide-y">
-                {historyItems.length === 0 ? (
-                  <div className="p-12 text-center">
-                    <CheckCircle2 className="mx-auto h-8 w-8 text-muted-foreground/50" />
-                    <p className="mt-2 text-sm font-medium">Nenhum histórico hoje</p>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      Atendimentos finalizados ou ausentes aparecerão aqui.
-                    </p>
-                  </div>
-                ) : (
-                  historyItems.map((item) => (
-                    <div
-                      key={item.id}
-                      className="flex flex-wrap items-center justify-between gap-3 p-4 opacity-80 transition hover:opacity-100"
+                  {activeTab === 'ativos' && activeRooms.length === 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-xs text-amber-600 hover:text-amber-700 dark:text-amber-400"
+                      onClick={() => setSettingsOpen(true)}
                     >
-                      <div className="flex items-center gap-3">
-                        <span className="font-mono text-base font-bold text-muted-foreground">
-                          {item.ticket}
-                        </span>
-                        <div>
-                          <p className="text-sm font-medium">{item.petName || item.tutorName}</p>
-                          <p className="text-xs text-muted-foreground">
-                            Tutor: {item.tutorName}
-                            {item.veterinarianName && ` · Vet: ${item.veterinarianName}`}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        <Badge variant="outline" className="text-xs">
-                          {QUEUE_STATUS_LABEL[item.status]}
-                        </Badge>
-                        {item.status === 'ausente' && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="h-8 text-xs"
-                            onClick={() => runAction(item.id, 'retornar')}
-                          >
-                            <RotateCcw className="mr-1 h-3.5 w-3.5" />
-                            Retornar à fila
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        {/* Próximos da Fila */}
-        <Card className="shadow-sm">
-          <CardContent className="p-5">
-            <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-sm">Próximos Chamados</h3>
-              <Badge variant="secondary" className="text-xs">
-                {waitingItems.length} aguardando
-              </Badge>
+                      <AlertTriangle className="mr-1 h-3.5 w-3.5" />
+                      Nenhuma sala cadastrada
+                    </Button>
+                  )}
+                </div>
+              </Tabs>
             </div>
 
-            <div className="mt-4 space-y-3">
-              {waitingItems.slice(0, 6).map((item, idx) => (
-                <div
-                  key={item.id}
-                  className="flex items-center justify-between rounded-lg border bg-muted/30 p-2.5 transition hover:bg-muted/60"
-                >
-                  <div className="flex items-center gap-3">
-                    <span className="grid h-6 w-6 place-items-center rounded-full bg-primary/10 text-xs font-bold text-primary">
-                      {idx + 1}
-                    </span>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-sm font-bold">{item.ticket}</span>
-                        <span className="text-xs font-medium">
-                          {item.petName || item.tutorName}
-                        </span>
+            <CardContent className="p-0">
+              {activeTab === 'ativos' ? (
+                <div>
+                  {/* Barra de Filtros da Recepção */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/20 p-3">
+                    <div className="flex flex-1 flex-wrap items-center gap-2">
+                      <div className="relative min-w-[180px] flex-1 sm:max-w-xs">
+                        <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
+                        <Input
+                          placeholder="Buscar senha, tutor ou pet..."
+                          value={filterSearch}
+                          onChange={(e) => setFilterSearch(e.target.value)}
+                          className="h-8 pl-8 text-xs"
+                        />
                       </div>
-                      <p className="text-[11px] text-muted-foreground">
-                        {tempoDecorrido(item.arrivedAt)}
+
+                      {/* Filtro por Fila / Serviço */}
+                      <Select value={filterService} onValueChange={setFilterService}>
+                        <SelectTrigger className="h-8 w-32 text-xs">
+                          <SelectValue placeholder="Fila" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="all">Todas as Filas</SelectItem>
+                          {allServices.map((s) => (
+                            <SelectItem key={s.id} value={s.id}>
+                              {s.name || s.nome}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+
+                      {/* Filtro por Sala */}
+                      <Select value={filterRoom} onValueChange={setFilterRoom}>
+                        <SelectTrigger className="h-8 w-32 text-xs">
+                          <SelectValue placeholder="Sala" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="all">Todas as Salas</SelectItem>
+                          {allRooms.map((r) => (
+                            <SelectItem key={r.id} value={r.id}>
+                              {r.name || r.nome}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+
+                      {/* Filtro por Prioridade */}
+                      <Select value={filterPriority} onValueChange={setFilterPriority}>
+                        <SelectTrigger className="h-8 w-32 text-xs">
+                          <SelectValue placeholder="Prioridade" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="all">Todas as Prioridades</SelectItem>
+                          <SelectItem value="emergencia">Urgente</SelectItem>
+                          <SelectItem value="prioridade">Preferencial</SelectItem>
+                          <SelectItem value="normal">Normal</SelectItem>
+                        </SelectContent>
+                      </Select>
+
+                      {hasActiveFilters && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-8 text-xs text-muted-foreground hover:text-foreground"
+                          onClick={handleClearFilters}
+                        >
+                          <X className="mr-1 h-3.5 w-3.5" />
+                          Limpar
+                        </Button>
+                      )}
+                    </div>
+
+                    {/* Alerta de Espera Configurável */}
+                    <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      <Clock className="h-3.5 w-3.5" />
+                      <span>Alerta de espera:</span>
+                      <Select
+                        value={String(waitTimeThreshold)}
+                        onValueChange={(v) => setWaitTimeThreshold(Number(v))}
+                      >
+                        <SelectTrigger className="h-7 w-20 text-[11px]">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="15">15 min</SelectItem>
+                          <SelectItem value="30">30 min</SelectItem>
+                          <SelectItem value="45">45 min</SelectItem>
+                          <SelectItem value="60">60 min</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+
+                  {/* Lista de Itens Ativos */}
+                  <div className="divide-y">
+                    {filteredActiveItems.length === 0 ? (
+                      <div className="p-12 text-center">
+                        <Hourglass className="mx-auto h-8 w-8 text-muted-foreground/50" />
+                        <p className="mt-2 text-sm font-medium">
+                          {hasActiveFilters
+                            ? 'Nenhum paciente corresponde aos filtros aplicados.'
+                            : 'Fila vazia no momento'}
+                        </p>
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          {hasActiveFilters
+                            ? 'Tente remover ou alterar os filtros acima.'
+                            : 'Clique em "Adicionar à fila" para gerar a senha de um paciente.'}
+                        </p>
+                      </div>
+                    ) : (
+                      filteredActiveItems.map((item) => (
+                        <QueueItemRow
+                          key={item.id}
+                          item={item}
+                          services={allServices}
+                          allRooms={allRooms}
+                          activeRooms={activeRooms}
+                          currentRoomId={currentRoomId}
+                          currentRoomName={currentRoomName}
+                          waitTimeThreshold={waitTimeThreshold}
+                          onAction={runAction}
+                          onTransferRoom={handleTransferRoom}
+                          onOpenTransferDialog={handleOpenTransfer}
+                          onEdit={handleOpenEdit}
+                          onDelete={setItemToDelete}
+                          onPrint={imprimirSenha}
+                        />
+                      ))
+                    )}
+                  </div>
+                </div>
+              ) : activeTab === 'agendados' ? (
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/20 p-3">
+                    <div className="relative min-w-[200px] flex-1">
+                      <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
+                      <Input
+                        placeholder="Filtrar agendados por pet, tutor ou telefone..."
+                        value={buscaGoogle}
+                        onChange={(e) => setBuscaGoogle(e.target.value)}
+                        className="h-8 pl-8 text-xs"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {qtdOcultosGoogleHoje > 0 && (
+                        <Button
+                          size="sm"
+                          variant={mostrarOcultosGoogle ? 'secondary' : 'ghost'}
+                          onClick={() => setMostrarOcultosGoogle((v) => !v)}
+                          className="h-8 gap-1.5 text-xs"
+                          title="Alternar visualização dos agendamentos removidos desta lista hoje"
+                        >
+                          {mostrarOcultosGoogle ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                          Ocultos ({qtdOcultosGoogleHoje})
+                        </Button>
+                      )}
+                      <Button size="sm" variant="ghost" onClick={handleSyncGoogle} disabled={sincronizandoGoogle} className="h-8 gap-1.5 text-xs" title="Sincronizar com Google Agenda">
+                        <RefreshCw className={cn('h-3 w-3', (sincronizandoGoogle || isFetchingGoogle) && 'animate-spin')} />
+                        {sincronizandoGoogle ? 'Sincronizando...' : 'Atualizar'}
+                      </Button>
+                    </div>
+                  </div>
+                  {googleEventosFiltrados.length === 0 ? (
+                    <div className="p-12 text-center">
+                      <CalendarClock className="mx-auto h-8 w-8 text-muted-foreground/50" />
+                      <p className="mt-2 text-sm font-medium">
+                        {buscaGoogle ? 'Nenhum agendamento encontrado para esta busca.' : 'Nenhum agendamento do Google para hoje.'}
+                      </p>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        Os agendamentos das agendas sincronizadas (exceto Bloqueio e Almoço) aparecem aqui para check-in ou edição manual.
                       </p>
                     </div>
-                  </div>
-
-                  <Badge
-                    variant={item.priority === 'emergencia' ? 'destructive' : 'outline'}
-                    className="text-[10px]"
-                  >
-                    {QUEUE_PRIORITY_LABEL[item.priority]}
-                  </Badge>
+                  ) : (
+                    <div className="divide-y">
+                      {googleEventosFiltrados.map((evento) => {
+                        const itemNaFila = encontrarItemNaFila(evento, allItems);
+                        const fone = evento.phone ? evento.phone.replace(/\D/g, '') : '';
+                        const isOculto = ocultosGoogleSet.has(evento.id);
+                        return (
+                          <div key={evento.id} className={cn('flex flex-wrap items-center justify-between gap-3 p-4 transition hover:bg-muted/20', isOculto && 'opacity-60 bg-muted/20')}>
+                            <div className="flex min-w-[220px] flex-1 items-center gap-3.5">
+                              <div className="flex flex-col items-center justify-center rounded-lg bg-blue-500/10 px-2.5 py-1.5 font-mono text-xs font-bold text-blue-600 dark:text-blue-400">
+                                <Clock className="mb-0.5 h-3 w-3 opacity-70" />
+                                {formatarHoraEvento(evento.start_time)}
+                              </div>
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-2">
+                                  <span className="flex items-center gap-1.5 text-sm font-semibold">
+                                    <Dog className="h-4 w-4 text-primary" />
+                                    {evento.pet_name || 'Pet sem nome'}
+                                  </span>
+                                  <span className="text-xs text-muted-foreground">·</span>
+                                  <span className="flex items-center gap-1 text-xs text-foreground/80">
+                                    <User className="h-3 w-3 text-muted-foreground" />
+                                    {evento.owner_name || evento.summary}
+                                  </span>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                                  <Badge variant="outline" className="px-1.5 py-0 text-[11px]">
+                                    <CalendarDays className="mr-1 h-3 w-3 text-primary/70" />
+                                    {evento.service || evento.calendar_name || 'Agendamento'}
+                                  </Badge>
+                                  {fone && (
+                                    <a
+                                      href={`https://wa.me/55${fone.replace(/^55/, '')}`}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="flex items-center gap-1 text-[11px] text-emerald-600 hover:underline dark:text-emerald-400"
+                                      title="Abrir WhatsApp"
+                                    >
+                                      <MessageCircle className="h-3 w-3" />
+                                      {formatarTelefoneEvento(evento.phone)}
+                                    </a>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {itemNaFila ? (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <Badge className="gap-1 border-emerald-500/30 bg-emerald-500/15 text-xs text-emerald-700 dark:text-emerald-400">
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                    Na fila: {itemNaFila.ticket} ({QUEUE_STATUS_LABEL[itemNaFila.status]})
+                                  </Badge>
+                                  {itemNaFila.roomId && (
+                                    <Badge variant="secondary" className="text-xs">
+                                      {allRooms.find((r) => r.id === itemNaFila.roomId)?.name || 'Consultório'}
+                                    </Badge>
+                                  )}
+                                  {!['finalizado', 'cancelado'].includes(itemNaFila.status) && (
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      className="h-8 gap-1 text-xs"
+                                      onClick={() => handleOpenEdit(itemNaFila)}
+                                      title="Alterar dados, prioridade, fila ou sala"
+                                    >
+                                      <Pencil className="h-3.5 w-3.5" />
+                                      Alterar
+                                    </Button>
+                                  )}
+                                  <Button
+                                    size="icon"
+                                    variant="ghost"
+                                    className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                                    onClick={() => setItemToDelete(itemNaFila)}
+                                    title="Remover da fila"
+                                    aria-label={`Remover senha ${itemNaFila.ticket} da fila`}
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </Button>
+                                </div>
+                              ) : (
+                                <>
+                                  <Badge variant="outline" className="border-amber-300 text-xs text-amber-600 dark:text-amber-400">
+                                    Aguardando chegada
+                                  </Badge>
+                                  <Button size="sm" className="h-8 gap-1 text-xs" onClick={() => handleQuickCheckinDoGoogle(evento)} disabled={createItem.isPending}>
+                                    <Plus className="h-3.5 w-3.5" />
+                                    Fazer check-in
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-8 gap-1 text-xs"
+                                    onClick={() => handleOpenManualCheckinDoGoogle(evento)}
+                                    title="Ajustar dados, prioridade ou sala antes de colocar na fila"
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" />
+                                    Ajustar e incluir
+                                  </Button>
+                                  {isOculto ? (
+                                    <Button
+                                      size="sm"
+                                      variant="ghost"
+                                      className="h-8 gap-1 text-xs"
+                                      onClick={() => handleRestaurarEventoGoogle(evento.id)}
+                                      title="Restaurar na lista de agendados"
+                                    >
+                                      <RotateCcw className="h-3.5 w-3.5" />
+                                      Restaurar
+                                    </Button>
+                                  ) : (
+                                    <Button
+                                      size="icon"
+                                      variant="ghost"
+                                      className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                                      onClick={() => handleOcultarEventoGoogle(evento.id)}
+                                      title="Remover da lista de hoje"
+                                      aria-label="Remover agendamento da lista de hoje"
+                                    >
+                                      <Trash2 className="h-4 w-4" />
+                                    </Button>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              ))}
+              ) : (
+                <div className="divide-y">
+                  {historyItems.length === 0 ? (
+                    <div className="p-12 text-center">
+                      <CheckCircle2 className="mx-auto h-8 w-8 text-muted-foreground/50" />
+                      <p className="mt-2 text-sm font-medium">Nenhum histórico hoje</p>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        Atendimentos finalizados, não comparecimentos ou cancelados aparecerão aqui.
+                      </p>
+                    </div>
+                  ) : (
+                    historyItems.map((item) => (
+                      <div
+                        key={item.id}
+                        className="flex flex-wrap items-center justify-between gap-3 p-4 opacity-85 transition hover:opacity-100"
+                      >
+                        <div className="flex items-center gap-3">
+                          <span className="font-mono text-base font-bold text-muted-foreground">
+                            {item.ticket}
+                          </span>
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <p className="text-sm font-medium">{item.petName || item.tutorName}</p>
+                              <Badge
+                                variant={item.priority === 'emergencia' ? 'destructive' : 'outline'}
+                                className="text-[10px]"
+                              >
+                                {QUEUE_PRIORITY_LABEL[item.priority]}
+                              </Badge>
+                            </div>
+                            <p className="text-xs text-muted-foreground">
+                              Tutor: {item.tutorName}
+                              {item.motivoResumido && ` · Motivo: ${item.motivoResumido}`}
+                              {item.veterinarianName && ` · Vet: ${item.veterinarianName}`}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground pt-0.5">
+                              <span>Chegada: {formatarHora(item.arrivedAt)}</span>
+                              {item.finishedAt && (
+                                <span>· Fim: {formatarHora(item.finishedAt)}</span>
+                              )}
+                              {item.status === 'ausente' && item.ausenteEm && (
+                                <span>· Ausente em: {formatarHora(item.ausenteEm)}</span>
+                              )}
+                              {item.status === 'cancelado' && item.canceladoEm && (
+                                <span>· Cancelado em: {formatarHora(item.canceladoEm)}</span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
 
-              {waitingItems.length === 0 && (
-                <p className="py-4 text-center text-xs text-muted-foreground">
-                  Nenhum paciente aguardando no momento.
-                </p>
+                        <div className="flex items-center gap-2">
+                          <Badge
+                            variant={
+                              item.status === 'finalizado'
+                                ? 'outline'
+                                : item.status === 'ausente'
+                                ? 'secondary'
+                                : 'destructive'
+                            }
+                            className="text-xs"
+                          >
+                            {QUEUE_STATUS_LABEL[item.status]}
+                          </Badge>
+                          {item.status === 'ausente' && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-8 text-xs gap-1"
+                              onClick={() => runAction(item.id, 'retornar')}
+                              title="Retornar paciente para a fila de espera"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              Retornar à fila
+                            </Button>
+                          )}
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                            onClick={() => setItemToDelete(item)}
+                            title="Remover permanentemente da fila"
+                            aria-label={`Remover senha ${item.ticket} da fila`}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
               )}
-            </div>
-          </CardContent>
-        </Card>
+            </CardContent>
+          </Card>
+
+          {/* Próximos da Fila */}
+          <Card className="shadow-sm">
+            <CardContent className="p-5">
+              <div className="flex items-center justify-between">
+                <h3 className="font-semibold text-sm">Próximos Chamados</h3>
+                <Badge variant="secondary" className="text-xs">
+                  {waitingItems.length} aguardando
+                </Badge>
+              </div>
+
+              <div className="mt-4 space-y-3">
+                {waitingItems.slice(0, 6).map((item, idx) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between rounded-lg border bg-muted/30 p-2.5 transition hover:bg-muted/60"
+                  >
+                    <div className="flex items-center gap-3">
+                      <span className="grid h-6 w-6 place-items-center rounded-full bg-primary/10 text-xs font-bold text-primary">
+                        {idx + 1}
+                      </span>
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-sm font-bold">{item.ticket}</span>
+                          <span className="text-xs font-medium">
+                            {item.petName || item.tutorName}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-muted-foreground">
+                          {tempoDecorrido(item.arrivedAt)}
+                          {item.motivoResumido && ` · ${item.motivoResumido}`}
+                        </p>
+                      </div>
+                    </div>
+
+                    <Badge
+                      variant={item.priority === 'emergencia' ? 'destructive' : item.priority === 'prioridade' ? 'secondary' : 'outline'}
+                      className="text-[10px]"
+                    >
+                      {QUEUE_PRIORITY_LABEL[item.priority]}
+                    </Badge>
+                  </div>
+                ))}
+
+                {waitingItems.length === 0 && (
+                  <p className="py-4 text-center text-xs text-muted-foreground">
+                    Nenhum paciente aguardando no momento.
+                  </p>
+                )}
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      )}
       </div>
-    </PageContainer>
+    </div>
   );
 }
 
-// Linha de cada paciente com ações contextuais e troca de sala
+function FilaStatCard({
+  title,
+  value,
+  icon,
+  tone = 'default',
+}: {
+  title: string;
+  value: number;
+  icon: ReactNode;
+  tone?: 'default' | 'warning' | 'success';
+}) {
+  const chip =
+    tone === 'warning'
+      ? 'bg-amber-500/10 text-amber-600'
+      : tone === 'success'
+      ? 'bg-emerald-500/10 text-emerald-600'
+      : 'bg-accent text-accent-foreground';
+  return (
+    <Card className="shadow-sm">
+      <CardHeader className="pb-2">
+        <CardTitle className="text-sm font-medium text-muted-foreground">{title}</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <div className="flex items-center justify-between">
+          <div className="text-3xl font-bold tabular-nums">{value}</div>
+          <div className={cn('rounded-full p-2', chip)} aria-hidden="true">
+            {icon}
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+// Linha de cada paciente com ações contextuais e troca de sala/fila
 function QueueItemRow({
   item,
   services,
@@ -623,8 +1512,12 @@ function QueueItemRow({
   activeRooms,
   currentRoomId,
   currentRoomName,
+  waitTimeThreshold = 30,
   onAction,
   onTransferRoom,
+  onOpenTransferDialog,
+  onEdit,
+  onDelete,
   onPrint,
 }: {
   item: QueueItem;
@@ -633,44 +1526,100 @@ function QueueItemRow({
   activeRooms: QueueRoom[];
   currentRoomId: string;
   currentRoomName?: string;
+  waitTimeThreshold?: number;
   onAction: (id: string, action: string, roomId?: string | null) => Promise<void>;
   onTransferRoom: (itemId: string, newRoomId: string) => Promise<void>;
+  onOpenTransferDialog: (item: QueueItem) => void;
+  onEdit: (item: QueueItem) => void;
+  onDelete: (item: QueueItem) => void;
   onPrint: (item: QueueItem) => void;
 }) {
   const service = services.find((s) => s.id === item.serviceId);
   const room = allRooms.find((r) => r.id === item.roomId);
+  const minutesWaiting = calculaMinutosEspera(item.arrivedAt);
+  const isOverWaitThreshold = item.status === 'aguardando' && minutesWaiting >= waitTimeThreshold;
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 p-4 transition hover:bg-muted/20">
+    <div
+      className={`flex flex-wrap items-center justify-between gap-3 p-4 transition ${
+        item.priority === 'emergencia'
+          ? 'bg-rose-50/40 dark:bg-rose-950/20 hover:bg-rose-50/70'
+          : isOverWaitThreshold
+          ? 'bg-amber-50/30 dark:bg-amber-950/10 hover:bg-amber-50/60'
+          : 'hover:bg-muted/20'
+      }`}
+    >
       {/* Informações do Paciente */}
-      <div className="flex min-w-[200px] flex-1 items-center gap-3.5">
-        <div className="flex flex-col items-center justify-center rounded-lg bg-primary/10 px-2.5 py-1.5 font-mono text-base font-bold text-primary">
+      <div className="flex min-w-[220px] flex-1 items-center gap-3.5">
+        <div
+          className={`flex flex-col items-center justify-center rounded-lg px-2.5 py-1.5 font-mono text-base font-bold shadow-sm ${
+            item.priority === 'emergencia'
+              ? 'bg-red-600 text-white animate-pulse'
+              : 'bg-primary/10 text-primary'
+          }`}
+        >
           {item.ticket}
         </div>
 
-        <div>
-          <div className="flex items-center gap-2">
+        <div className="space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2">
             <b className="text-sm font-semibold">{item.petName || item.tutorName}</b>
-            <Badge
-              variant={item.priority === 'emergencia' ? 'destructive' : 'secondary'}
-              className="text-[10px]"
-            >
-              {QUEUE_PRIORITY_LABEL[item.priority]}
-            </Badge>
+
+            {/* Badges de Prioridade */}
+            {item.priority === 'emergencia' ? (
+              <Badge
+                variant="destructive"
+                className="text-[10px] font-bold uppercase tracking-wider bg-red-600 hover:bg-red-700 shadow-sm gap-1"
+              >
+                <AlertTriangle className="h-3 w-3" />
+                Urgente
+              </Badge>
+            ) : item.priority === 'prioridade' ? (
+              <Badge
+                variant="secondary"
+                className="text-[10px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
+              >
+                Preferencial
+              </Badge>
+            ) : (
+              <Badge variant="outline" className="text-[10px] text-muted-foreground">
+                Normal
+              </Badge>
+            )}
+
+            {/* Fila / Serviço */}
             {service && (
-              <Badge variant="outline" className="text-[10px]">
+              <Badge variant="outline" className="text-[10px] font-medium">
                 {service.name || service.nome}
               </Badge>
             )}
+
             {item.origin && item.origin !== 'balcao' && (
               <Badge variant="outline" className="border-sky-300 text-[10px] text-sky-700 dark:text-sky-300">
                 {QUEUE_ORIGIN_LABEL[item.origin]}
               </Badge>
             )}
+
+            {/* Alerta de Espera Prolongada */}
+            {isOverWaitThreshold && (
+              <Badge
+                variant="destructive"
+                className="text-[10px] bg-amber-600 hover:bg-amber-700 gap-1 text-white animate-pulse"
+                title={`Tempo de espera de ${minutesWaiting} min excede o limite de ${waitTimeThreshold} min`}
+              >
+                <Clock className="h-3 w-3" />
+                Espera &gt; {waitTimeThreshold} min
+              </Badge>
+            )}
           </div>
 
-          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <span>Tutor: {item.tutorName}</span>
+            {item.motivoResumido && (
+              <span className="font-medium text-foreground">
+                · Motivo: <span className="text-muted-foreground font-normal">{item.motivoResumido}</span>
+              </span>
+            )}
             {item.veterinarianName && <span>· Vet: {item.veterinarianName}</span>}
             {item.phone && (
               <a
@@ -690,8 +1639,8 @@ function QueueItemRow({
               </a>
             )}
             <span className="flex items-center gap-1">
-              <Clock className="h-3 w-3" />
-              {tempoDecorrido(item.arrivedAt)}
+              <Clock className="h-3 w-3 opacity-60" />
+              {formatarHora(item.arrivedAt)} ({tempoDecorrido(item.arrivedAt)})
             </span>
 
             {/* Sala com opção rápida de transferir */}
@@ -702,7 +1651,7 @@ function QueueItemRow({
                     <DropdownMenuTrigger asChild>
                       <button
                         className="flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-300"
-                        title="Clique para transferir para outra sala"
+                        title="Clique para trocar de sala"
                       >
                         <DoorOpen className="h-3 w-3" />
                         {room ? room.name : 'Sem sala definida'}
@@ -750,13 +1699,24 @@ function QueueItemRow({
           <Printer className="h-4 w-4" />
         </Button>
 
+        <Button
+          size="icon"
+          variant="ghost"
+          className="h-8 w-8 text-muted-foreground hover:text-foreground"
+          onClick={() => onEdit(item)}
+          title="Alterar dados, prioridade, fila ou sala"
+          aria-label={`Alterar senha ${item.ticket}`}
+        >
+          <Pencil className="h-4 w-4" />
+        </Button>
+
         {/* Status: Aguardando */}
         {item.status === 'aguardando' && (
           <div className="flex items-center gap-1">
             {activeRooms.length > 1 ? (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <Button size="sm" className="h-8 gap-1">
+                  <Button size="sm" className="h-8 gap-1 shadow-sm">
                     <Megaphone className="h-3.5 w-3.5" />
                     Chamar
                     <ChevronDown className="h-3.5 w-3.5 opacity-70" />
@@ -780,7 +1740,7 @@ function QueueItemRow({
             ) : (
               <Button
                 size="sm"
-                className="h-8 gap-1"
+                className="h-8 gap-1 shadow-sm"
                 onClick={() => onAction(item.id, 'chamar', currentRoomId || activeRooms[0]?.id)}
               >
                 <Megaphone className="h-3.5 w-3.5" />
@@ -790,11 +1750,33 @@ function QueueItemRow({
 
             <Button
               size="sm"
+              variant="outline"
+              className="h-8 gap-1 text-xs"
+              onClick={() => onOpenTransferDialog(item)}
+              title="Transferir para outra fila ou sala"
+            >
+              <ArrowRightLeft className="h-3.5 w-3.5" />
+              Transferir
+            </Button>
+
+            <Button
+              size="sm"
               variant="ghost"
               className="h-8 text-xs text-muted-foreground hover:text-destructive"
               onClick={() => onAction(item.id, 'cancelar')}
             >
               Cancelar
+            </Button>
+
+            <Button
+              size="icon"
+              variant="ghost"
+              className="h-8 w-8 text-muted-foreground hover:text-destructive"
+              onClick={() => onDelete(item)}
+              title="Remover da fila"
+              aria-label={`Remover senha ${item.ticket} da fila`}
+            >
+              <Trash2 className="h-4 w-4" />
             </Button>
           </div>
         )}
@@ -807,7 +1789,7 @@ function QueueItemRow({
               variant="outline"
               className="h-8 gap-1 text-xs"
               onClick={() => onAction(item.id, 'chamar', item.roomId || currentRoomId)}
-              title="Tocar sinal sonoro novamente na TV"
+              title="Tocar sinal sonoro novamente no painel da TV"
             >
               <Volume2 className="h-3.5 w-3.5 text-emerald-600" />
               Rechamar
@@ -815,7 +1797,7 @@ function QueueItemRow({
 
             <Button
               size="sm"
-              className="h-8 gap-1 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+              className="h-8 gap-1 text-xs bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm"
               onClick={() => onAction(item.id, 'iniciar')}
             >
               <UserCheck className="h-3.5 w-3.5" />
@@ -824,11 +1806,54 @@ function QueueItemRow({
 
             <Button
               size="sm"
+              variant="outline"
+              className="h-8 gap-1 text-xs"
+              onClick={() => onOpenTransferDialog(item)}
+              title="Transferir para outra sala ou fila"
+            >
+              <ArrowRightLeft className="h-3.5 w-3.5" />
+              Transferir
+            </Button>
+
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-8 gap-1 text-xs text-muted-foreground hover:text-foreground"
+              onClick={() => onAction(item.id, 'retornar')}
+              title="Retornar paciente para a fila de espera"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Retornar
+            </Button>
+
+            <Button
+              size="sm"
               variant="ghost"
               className="h-8 text-xs text-muted-foreground hover:text-amber-600"
               onClick={() => onAction(item.id, 'ausente')}
+              title="Registrar que o paciente não compareceu"
             >
-              Ausente
+              Não compareceu
+            </Button>
+
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-8 text-xs text-muted-foreground hover:text-destructive"
+              onClick={() => onAction(item.id, 'cancelar')}
+            >
+              Cancelar
+            </Button>
+
+            <Button
+              size="icon"
+              variant="ghost"
+              className="h-8 w-8 text-muted-foreground hover:text-destructive"
+              onClick={() => onDelete(item)}
+              title="Remover da fila"
+              aria-label={`Remover senha ${item.ticket} da fila`}
+            >
+              <Trash2 className="h-4 w-4" />
             </Button>
           </div>
         )}
@@ -838,7 +1863,7 @@ function QueueItemRow({
           <div className="flex items-center gap-1.5">
             <Button
               size="sm"
-              className="h-8 gap-1 text-xs bg-blue-600 hover:bg-blue-700 text-white"
+              className="h-8 gap-1 text-xs bg-blue-600 hover:bg-blue-700 text-white shadow-sm"
               onClick={() => onAction(item.id, 'finalizar')}
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
@@ -847,11 +1872,53 @@ function QueueItemRow({
 
             <Button
               size="sm"
+              variant="outline"
+              className="h-8 gap-1 text-xs"
+              onClick={() => onOpenTransferDialog(item)}
+              title="Transferir para outra sala ou setor"
+            >
+              <ArrowRightLeft className="h-3.5 w-3.5" />
+              Transferir
+            </Button>
+
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-8 gap-1 text-xs text-muted-foreground hover:text-foreground"
+              onClick={() => onAction(item.id, 'retornar')}
+              title="Retornar paciente para a fila de espera"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Retornar
+            </Button>
+
+            <Button
+              size="sm"
               variant="ghost"
               className="h-8 text-xs text-muted-foreground hover:text-amber-600"
               onClick={() => onAction(item.id, 'ausente')}
             >
-              Ausente
+              Não compareceu
+            </Button>
+
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-8 text-xs text-muted-foreground hover:text-destructive"
+              onClick={() => onAction(item.id, 'cancelar')}
+            >
+              Cancelar
+            </Button>
+
+            <Button
+              size="icon"
+              variant="ghost"
+              className="h-8 w-8 text-muted-foreground hover:text-destructive"
+              onClick={() => onDelete(item)}
+              title="Remover da fila"
+              aria-label={`Remover senha ${item.ticket} da fila`}
+            >
+              <Trash2 className="h-4 w-4" />
             </Button>
           </div>
         )}
@@ -1329,7 +2396,7 @@ function QueueSettingsDialog({
   );
 }
 
-// Modal de Adicionar à Fila (Gerar Senha)
+// Modal de Adicionar à Fila (Gerar Senha com busca de cliente e dados mínimos)
 const CHAVE_IMPRIMIR_BALCAO = 'fila_imprimir_balcao';
 
 function lerImprimirBalcao(): boolean {
@@ -1342,13 +2409,19 @@ function lerImprimirBalcao(): boolean {
 
 function NewQueueItem({
   services,
+  rooms = [],
   whatsappAtivo,
   onOpenSettings,
+  prefill,
+  onClearPrefill,
   onCreate,
 }: {
   services: QueueService[];
+  rooms?: QueueRoom[];
   whatsappAtivo: boolean;
   onOpenSettings: () => void;
+  prefill?: GoogleCheckinPrefill | null;
+  onClearPrefill?: () => void;
   onCreate: (v: {
     serviceId: string;
     tutorName: string;
@@ -1357,7 +2430,10 @@ function NewQueueItem({
     priority: QueuePriority;
     clienteId?: number | null;
     petId?: string | null;
+    motivoResumido?: string | null;
+    roomId?: string | null;
     phone?: string | null;
+    origin?: QueueOrigin;
     imprimir: boolean;
   }) => Promise<void>;
 }) {
@@ -1367,25 +2443,14 @@ function NewQueueItem({
   const [pet, setPet] = useState('');
   const [vet, setVet] = useState('');
   const [phone, setPhone] = useState('');
-  const [priority, setPriority] = useState<QueuePriority>('normal');
-  const [submitting, setSubmitting] = useState(false);
-  const [cliente, setCliente] = useState<SelectedClientData | null>(null);
   const [imprimir, setImprimir] = useState(lerImprimirBalcao);
-
-  const escolherCliente = (c: SelectedClientData) => {
-    setCliente(c);
-    setTutor(c.tutorName);
-    setPet(c.petName);
-    // O telefone do cadastro costuma vir como JID (5541...@s.whatsapp.net): ficam só os dígitos.
-    setPhone(c.phone ? c.phone.replace(/@.*$/, '').replace(/\D/g, '') : '');
-  };
-
-  const limparCliente = () => {
-    setCliente(null);
-    setTutor('');
-    setPet('');
-    setPhone('');
-  };
+  const [motivoResumido, setMotivoResumido] = useState('');
+  const [roomId, setRoomId] = useState<string>('none');
+  const [priority, setPriority] = useState<QueuePriority>('normal');
+  const [origin, setOrigin] = useState<QueueOrigin>('balcao');
+  const [urgentConfirmed, setUrgentConfirmed] = useState(false);
+  const [selectedClient, setSelectedClient] = useState<SelectedClientData | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   // Auto-seleciona primeiro serviço se houver
   useEffect(() => {
@@ -1394,10 +2459,59 @@ function NewQueueItem({
     }
   }, [services, service]);
 
+  // Preenche o modal quando acionado via "Ajustar e incluir" na aba Agendados
+  useEffect(() => {
+    if (!prefill) return;
+    setService(prefill.serviceId || services[0]?.id || '');
+    setTutor(prefill.tutorName || '');
+    setPet(prefill.petName || '');
+    setPhone(prefill.phone || '');
+    setMotivoResumido(prefill.motivoResumido || '');
+    setVet('');
+    setRoomId('none');
+    setPriority('normal');
+    setUrgentConfirmed(false);
+    setSelectedClient(null);
+    setOrigin(prefill.origin || 'agenda');
+    setOpen(true);
+  }, [prefill, services]);
+
+  const handleOpenChange = (isOpen: boolean) => {
+    setOpen(isOpen);
+    if (!isOpen) {
+      setOrigin('balcao');
+      onClearPrefill?.();
+    }
+  };
+
+  const handleSelectClient = (data: SelectedClientData) => {
+    setSelectedClient(data);
+    setTutor(data.tutorName);
+    setPet(data.petName);
+    // O telefone do cadastro costuma vir como JID (5541...@s.whatsapp.net): ficam só os dígitos.
+    setPhone(data.phone ? data.phone.replace(/@.*$/, '').replace(/\D/g, '') : '');
+  };
+
+  const handleClearClient = () => {
+    setSelectedClient(null);
+    setPhone('');
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!service || !tutor.trim()) {
-      if (!service) toast.error('Selecione o tipo de atendimento.');
+    if (!service) {
+      toast.error('Selecione o tipo de atendimento.');
+      return;
+    }
+    if (!tutor.trim()) {
+      toast.error('Informe ou selecione o nome do tutor.');
+      return;
+    }
+
+    if (priority === 'emergencia' && !urgentConfirmed) {
+      toast.error('Confirmação obrigatória', {
+        description: 'A prioridade Urgente deve ser confirmada por membro autorizado da equipe.',
+      });
       return;
     }
 
@@ -1414,36 +2528,49 @@ function NewQueueItem({
         petName: pet.trim(),
         veterinarianName: vet.trim(),
         priority,
-        clienteId: cliente?.clienteId ?? null,
-        petId: cliente?.petId ?? null,
+        clienteId: selectedClient?.clienteId ?? null,
+        petId: selectedClient?.petId ?? null,
+        motivoResumido: motivoResumido.trim() || null,
+        roomId: roomId !== 'none' ? roomId : null,
         phone: phone.replace(/\D/g, '') || null,
+        origin,
         imprimir,
       });
+
+      // Limpa formulário e fecha
       setOpen(false);
       setTutor('');
       setPet('');
       setVet('');
       setPhone('');
-      setCliente(null);
+      setMotivoResumido('');
+      setRoomId('none');
       setPriority('normal');
+      setOrigin('balcao');
+      setUrgentConfirmed(false);
+      setSelectedClient(null);
+      onClearPrefill?.();
     } finally {
       setSubmitting(false);
     }
   };
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogTrigger asChild>
-        <Button size="sm">
+        <Button size="sm" className="h-9 shadow-sm" data-tour="queue-btn-emitir">
           <Plus className="mr-1.5 h-4 w-4" />
           Adicionar à fila
         </Button>
       </DialogTrigger>
-      <DialogContent>
+      <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>Novo Atendimento Presencial</DialogTitle>
+          <DialogTitle className="flex items-center gap-2">
+            <Tag className="h-5 w-5 text-primary" />
+            Novo Atendimento Presencial
+          </DialogTitle>
           <DialogDescription>
-            Gere a senha de atendimento para organizar a chamada do paciente.
+            Busque o tutor/pet no cadastro ou preencha manualmente para gerar a senha.
           </DialogDescription>
         </DialogHeader>
 
@@ -1463,24 +2590,32 @@ function NewQueueItem({
                 onOpenSettings();
               }}
             >
-              <Tag className="mr-1.5 h-3.5 w-3.5" />
+              <Settings2 className="mr-1.5 h-3.5 w-3.5" />
               Configurar Tipos de Atendimento
             </Button>
           </div>
         ) : (
-          <form className="space-y-3" onSubmit={handleSubmit}>
-            <div className="space-y-1">
-              <Label className="text-xs">Tipo de atendimento *</Label>
+          <form className="space-y-4 pt-1" onSubmit={handleSubmit}>
+            {/* Busca Integrada nos Dados Existentes */}
+            <QueueClientSearch
+              selectedClient={selectedClient}
+              onSelectClient={handleSelectClient}
+              onClearSelection={handleClearClient}
+            />
+
+            {/* Fila / Tipo de Atendimento */}
+            <div className="space-y-1.5">
+              <Label className="text-xs font-semibold">Tipo de atendimento / Fila *</Label>
               <Select value={service} onValueChange={setService}>
-                <SelectTrigger>
-                  <SelectValue placeholder="Selecione o tipo" />
+                <SelectTrigger className="text-xs">
+                  <SelectValue placeholder="Selecione o tipo de atendimento" />
                 </SelectTrigger>
                 <SelectContent>
                   {services.map((s) => {
                     const label = s.name || s.nome || 'Atendimento';
                     const prefix = s.prefix || s.prefixo || 'A';
                     return (
-                      <SelectItem key={s.id} value={s.id}>
+                      <SelectItem key={s.id} value={s.id} className="text-xs">
                         {label} (Senha {prefix}...)
                       </SelectItem>
                     );
@@ -1489,29 +2624,114 @@ function NewQueueItem({
               </Select>
             </div>
 
-            <div className="space-y-1">
-              <Label className="text-xs">Buscar cliente cadastrado (opcional)</Label>
-              <QueueClientSearch selectedClient={cliente} onSelectClient={escolherCliente} onClearSelection={limparCliente} />
+            {/* Dados do Tutor e Pet (Preenchidos ou Manuais) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="space-y-1">
+                <Label className="text-xs">Nome do tutor *</Label>
+                <Input
+                  value={tutor}
+                  onChange={(e) => setTutor(e.target.value)}
+                  placeholder="Ex: Carlos Oliveira"
+                  required
+                  className="text-xs"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <Label className="text-xs">Nome do pet</Label>
+                <Input
+                  value={pet}
+                  onChange={(e) => setPet(e.target.value)}
+                  placeholder="Ex: Pipoca"
+                  className="text-xs"
+                />
+              </div>
             </div>
 
+            {/* Motivo Resumido do Atendimento */}
             <div className="space-y-1">
-              <Label className="text-xs">Nome do tutor *</Label>
+              <Label className="text-xs">Motivo resumido do atendimento</Label>
               <Input
-                value={tutor}
-                onChange={(e) => setTutor(e.target.value)}
-                placeholder="Ex: Carlos Oliveira"
-                required
+                value={motivoResumido}
+                onChange={(e) => setMotivoResumido(e.target.value)}
+                placeholder="Ex: Vacina V10, Retorno dermatologia, Vômito e diarreia..."
+                className="text-xs"
               />
             </div>
 
-            <div className="space-y-1">
-              <Label className="text-xs">Nome do pet</Label>
-              <Input
-                value={pet}
-                onChange={(e) => setPet(e.target.value)}
-                placeholder="Ex: Pipoca"
-              />
+            {/* Prioridade e Local de Atendimento */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="space-y-1">
+                <Label className="text-xs font-semibold">Prioridade *</Label>
+                <Select
+                  value={priority}
+                  onValueChange={(v) => {
+                    setPriority(v as QueuePriority);
+                    if (v !== 'emergencia') setUrgentConfirmed(false);
+                  }}
+                >
+                  <SelectTrigger className="text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="normal" className="text-xs">
+                      Normal
+                    </SelectItem>
+                    <SelectItem value="prioridade" className="text-xs">
+                      Preferencial (Filhotes/Idosos)
+                    </SelectItem>
+                    <SelectItem value="emergencia" className="text-xs font-semibold text-rose-600">
+                      Urgente (Requer confirmação)
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1">
+                <Label className="text-xs">Sala/Consultório inicial (opcional)</Label>
+                <Select value={roomId} onValueChange={setRoomId}>
+                  <SelectTrigger className="text-xs">
+                    <SelectValue placeholder="Sem sala definida" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none" className="text-xs text-muted-foreground">
+                      Sem sala definida
+                    </SelectItem>
+                    {rooms.map((r) => (
+                      <SelectItem key={r.id} value={r.id} className="text-xs">
+                        {r.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
+
+            {/* Alerta e Confirmação Obrigatória para Urgência */}
+            {priority === 'emergencia' && (
+              <div className="rounded-lg border border-rose-300 bg-rose-50/80 p-3 text-xs text-rose-950 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-200">
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 mt-0.5 shrink-0" />
+                  <div className="space-y-1.5">
+                    <p className="font-semibold text-rose-900 dark:text-rose-200">
+                      Confirmação de Prioridade Urgente
+                    </p>
+                    <p className="text-[11px] text-muted-foreground">
+                      A prioridade urgente deve ser confirmada por um membro autorizado da equipe clínica.
+                    </p>
+                    <label className="flex items-center gap-2 pt-1 font-medium text-rose-900 dark:text-rose-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={urgentConfirmed}
+                        onChange={(e) => setUrgentConfirmed(e.target.checked)}
+                        className="h-4 w-4 rounded border-rose-300 text-rose-600 focus:ring-rose-500"
+                      />
+                      <span>Confirmado por membro autorizado da equipe clínica</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            )}
 
             <div className="space-y-1">
               <Label className="text-xs">WhatsApp do tutor (opcional)</Label>
@@ -1529,26 +2749,13 @@ function NewQueueItem({
             </div>
 
             <div className="space-y-1">
-              <Label className="text-xs">Veterinário responsável (opcional)</Label>
+              <Label className="text-xs text-muted-foreground">Veterinário responsável (opcional)</Label>
               <Input
                 value={vet}
                 onChange={(e) => setVet(e.target.value)}
                 placeholder="Ex: Dra. Mariana"
+                className="text-xs"
               />
-            </div>
-
-            <div className="space-y-1">
-              <Label className="text-xs">Prioridade</Label>
-              <Select value={priority} onValueChange={(v) => setPriority(v as QueuePriority)}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="normal">Normal</SelectItem>
-                  <SelectItem value="prioridade">Prioridade (Idosos/Filhotes)</SelectItem>
-                  <SelectItem value="emergencia">Emergência</SelectItem>
-                </SelectContent>
-              </Select>
             </div>
 
             <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
@@ -1556,8 +2763,12 @@ function NewQueueItem({
               Imprimir o cupom da senha (lembra a escolha neste computador)
             </label>
 
-            <Button className="w-full" disabled={submitting || !service}>
-              {submitting ? 'Gerando senha...' : 'Gerar Senha e Adicionar'}
+            <Button
+              type="submit"
+              className="w-full h-10 font-medium"
+              disabled={submitting || !service || (priority === 'emergencia' && !urgentConfirmed)}
+            >
+              {submitting ? 'Gerando senha...' : 'Gerar Senha e Incluir na Fila'}
             </Button>
           </form>
         )}

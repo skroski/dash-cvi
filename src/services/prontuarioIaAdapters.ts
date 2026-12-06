@@ -18,6 +18,9 @@ import {
   type DraftSubscription,
   type AppSettings,
   type PetDirectory,
+  type DriveArchiver,
+  type DriveSyncResult,
+  type ProntuarioDriveMode,
   type ProntuarioIaPorts,
   type ProntuarioAnexo,
   type DraftRow,
@@ -34,6 +37,8 @@ import {
   PRONTUARIO_IA_MAX_POLL_ATTEMPTS,
   TERMO_CONSENTIMENTO_IA_VERSAO,
   TERMO_CONSENTIMENTO_IA_OPERADORES,
+  extractGoogleDriveId,
+  isGoogleDriveStorageUrl,
 } from '@/lib/prontuarioIaCore';
 
 export interface ProntuarioIaConfigRow {
@@ -43,6 +48,8 @@ export interface ProntuarioIaConfigRow {
   veterinario_nome: string | null;
   crmv_responsavel: string | null;
   retencao_dias: number | null;
+  drive_mode?: ProntuarioDriveMode | null;
+  drive_folder_id?: string | null;
   updated_at?: string | null;
 }
 
@@ -207,6 +214,26 @@ export class SupabaseProntuarioRepository implements ProntuarioRepository {
 
 // ─── 2. Adaptador ProntuarioStorage (Seção 3.8, 9.2 e G-12) ─────────────────
 
+/** Edge Function BFF de arquivamento e streaming seguro no Google Drive. */
+export const PRONTUARIO_GOOGLE_DRIVE_EDGE_FUNCTION = 'prontuario-google-drive';
+
+async function extrairErroEdgeFunction(error: unknown, fallback: string): Promise<string> {
+  try {
+    const ctx = (error as { context?: Response })?.context;
+    if (ctx && typeof ctx.json === 'function') {
+      const corpo = await ctx.json();
+      if (corpo && typeof corpo.error === 'string') {
+        return corpo.error === 'unauthorized'
+          ? 'Sua sessão não tem permissão para acessar arquivos clínicos. Entre novamente com um usuário da equipe.'
+          : corpo.error;
+      }
+    }
+  } catch {
+    // Sem corpo JSON
+  }
+  return error instanceof Error && error.message ? error.message : fallback;
+}
+
 export class SupabaseProntuarioStorage implements ProntuarioStorage {
   async upload(path: string, file: Blob): Promise<void> {
     const { error } = await db.storage.from(MEDICAL_FILES_BUCKET).upload(path, file, {
@@ -220,6 +247,47 @@ export class SupabaseProntuarioStorage implements ProntuarioStorage {
   }
 
   async signedUrl(path: string, ttlSeconds: number): Promise<string> {
+    // Arquivos movidos definitivamente para o Google Drive (modo drive_only) são baixados via BFF autenticado
+    if (isGoogleDriveStorageUrl(path)) {
+      const fileId = extractGoogleDriveId(path.slice('gdrive://'.length));
+      if (!fileId) {
+        throw new Error('Identificador de arquivo no Google Drive inválido.');
+      }
+
+      const { data, error, response } = (await supabase.functions.invoke(
+        PRONTUARIO_GOOGLE_DRIVE_EDGE_FUNCTION,
+        {
+          body: { action: 'download_file', fileId },
+        }
+      )) as { data: unknown; error: unknown; response?: Response };
+
+      if (error || !data) {
+        const msg = await extrairErroEdgeFunction(
+          error,
+          'Falha ao baixar o arquivo arquivado no Google Drive.'
+        );
+        throw new Error(msg);
+      }
+
+      const headerMime = response?.headers?.get('X-Medical-Mime-Type') || '';
+      const blob =
+        data instanceof Blob
+          ? headerMime && headerMime !== 'application/octet-stream'
+            ? new Blob([data], { type: headerMime })
+            : data
+          : data instanceof ArrayBuffer
+          ? new Blob([data], { type: headerMime || 'application/octet-stream' })
+          : typeof data === 'string'
+          ? new Blob([data], { type: headerMime || 'text/plain;charset=utf-8' })
+          : null;
+
+      if (!blob) {
+        throw new Error('Formato inesperado ao abrir arquivo do Google Drive.');
+      }
+
+      return URL.createObjectURL(blob);
+    }
+
     const { data, error } = await db.storage
       .from(MEDICAL_FILES_BUCKET)
       .createSignedUrl(path, ttlSeconds);
@@ -229,6 +297,34 @@ export class SupabaseProntuarioStorage implements ProntuarioStorage {
     }
 
     return data.signedUrl;
+  }
+}
+
+export class SupabaseDriveArchiver implements DriveArchiver {
+  async syncRecord(recordId: string, options?: { forceSync?: boolean }): Promise<DriveSyncResult> {
+    const { data, error } = await supabase.functions.invoke(PRONTUARIO_GOOGLE_DRIVE_EDGE_FUNCTION, {
+      body: {
+        action: 'sync_record',
+        recordId,
+        forceSync: Boolean(options?.forceSync),
+      },
+    });
+
+    if (error) {
+      const msg = await extrairErroEdgeFunction(
+        error,
+        'Falha ao sincronizar prontuário com o Google Drive.'
+      );
+      throw new Error(msg);
+    }
+
+    if (data && typeof data === 'object' && (data as { ok?: boolean }).ok === false) {
+      throw new Error(
+        String((data as { error?: string }).error || 'Falha na sincronização com o Google Drive.')
+      );
+    }
+
+    return (data as DriveSyncResult) ?? { ok: true };
   }
 }
 
@@ -396,6 +492,8 @@ export class MutableAppSettings implements AppSettings {
     veterinario_nome: null,
     crmv_responsavel: null,
     retencao_dias: 90,
+    drive_mode: 'disabled',
+    drive_folder_id: null,
   };
 
   constructor(initial?: Partial<ProntuarioIaConfigRow>) {
@@ -435,6 +533,11 @@ export class MutableAppSettings implements AppSettings {
         : {}),
     };
   }
+
+  getDriveMode(): ProntuarioDriveMode {
+    const mode = this.config.drive_mode;
+    return mode === 'mirror' || mode === 'drive_only' ? mode : 'disabled';
+  }
 }
 
 // ─── 6. Adaptador PetDirectory (Seção 3.9, 4.1, 7.1 e 9.2) ──────────────────
@@ -469,6 +572,7 @@ export function createDefaultSupabasePorts(settings?: MutableAppSettings): {
   const draftWatcher = new SupabaseDraftWatcher(repository);
   const appSettings = settings ?? new MutableAppSettings();
   const petDirectory = new SupabasePetDirectory();
+  const driveArchiver = new SupabaseDriveArchiver();
 
   return {
     ports: {
@@ -478,12 +582,67 @@ export function createDefaultSupabasePorts(settings?: MutableAppSettings): {
       draftWatcher,
       settings: appSettings,
       petDirectory,
+      driveArchiver,
     },
     settings: appSettings,
   };
 }
 
 // ─── 7. Operações Auxiliares de Leitura e Gestão para a UI ───────────────────
+
+export interface GoogleDriveStatusInfo {
+  ok: boolean;
+  connected: boolean;
+  authMode?: 'oauth' | 'service_account' | 'access_token';
+  accountEmail?: string | null;
+  accountName?: string | null;
+  folder?: {
+    id: string;
+    name: string;
+    webViewLink: string;
+  } | null;
+}
+
+export async function testarConexaoGoogleDriveProntuario(
+  folderIdOrLink?: string | null
+): Promise<GoogleDriveStatusInfo> {
+  const raw = folderIdOrLink?.trim() || null;
+  const parsedFolderId = raw ? extractGoogleDriveId(raw) : null;
+  if (raw && !parsedFolderId) {
+    throw new Error('O link ou ID da pasta do Google Drive informado é inválido.');
+  }
+
+  const { data, error } = await supabase.functions.invoke(PRONTUARIO_GOOGLE_DRIVE_EDGE_FUNCTION, {
+    body: {
+      action: 'status',
+      folderId: parsedFolderId,
+    },
+  });
+
+  if (error) {
+    const msg = await extrairErroEdgeFunction(
+      error,
+      'Não foi possível verificar a conexão com o Google Drive.'
+    );
+    throw new Error(msg);
+  }
+
+  if (!data || (data as { ok?: boolean }).ok === false) {
+    throw new Error(
+      String((data as { error?: string })?.error || 'Falha na conexão com o Google Drive.')
+    );
+  }
+
+  return data as GoogleDriveStatusInfo;
+}
+
+export async function sincronizarProntuarioComGoogleDrive(
+  recordId: string,
+  forceSync = true
+): Promise<DriveSyncResult> {
+  const archiver = new SupabaseDriveArchiver();
+  return archiver.syncRecord(recordId, { forceSync });
+}
 
 export async function carregarConfigProntuarioIa(): Promise<ProntuarioIaConfigRow> {
   try {
@@ -497,6 +656,10 @@ export async function carregarConfigProntuarioIa(): Promise<ProntuarioIaConfigRo
       console.warn('[ProntuarioIA] Config não carregada (usando padrão):', error.message);
     }
 
+    const rawMode = data?.drive_mode;
+    const driveMode: ProntuarioDriveMode =
+      rawMode === 'mirror' || rawMode === 'drive_only' ? rawMode : 'disabled';
+
     return {
       id: 1,
       webhook_url: data?.webhook_url ?? null,
@@ -504,6 +667,8 @@ export async function carregarConfigProntuarioIa(): Promise<ProntuarioIaConfigRo
       veterinario_nome: data?.veterinario_nome ?? null,
       crmv_responsavel: data?.crmv_responsavel ?? null,
       retencao_dias: data?.retencao_dias ?? 90,
+      drive_mode: driveMode,
+      drive_folder_id: data?.drive_folder_id ?? null,
       updated_at: data?.updated_at ?? null,
     };
   } catch (err) {
@@ -515,6 +680,8 @@ export async function carregarConfigProntuarioIa(): Promise<ProntuarioIaConfigRo
       veterinario_nome: null,
       crmv_responsavel: null,
       retencao_dias: 90,
+      drive_mode: 'disabled',
+      drive_folder_id: null,
       updated_at: null,
     };
   }
@@ -523,6 +690,17 @@ export async function carregarConfigProntuarioIa(): Promise<ProntuarioIaConfigRo
 export async function salvarConfigProntuarioIa(
   input: Partial<Omit<ProntuarioIaConfigRow, 'id'>>
 ): Promise<ProntuarioIaConfigRow> {
+  const rawFolder = input.drive_folder_id?.trim() || '';
+  const normalizedFolderId = rawFolder ? extractGoogleDriveId(rawFolder) : null;
+  if (rawFolder && !normalizedFolderId) {
+    throw new Error('Link ou ID da pasta do Google Drive inválido.');
+  }
+
+  const driveMode: ProntuarioDriveMode =
+    input.drive_mode === 'mirror' || input.drive_mode === 'drive_only'
+      ? input.drive_mode
+      : 'disabled';
+
   const payload = {
     id: 1,
     webhook_url: input.webhook_url?.trim() || null,
@@ -530,6 +708,8 @@ export async function salvarConfigProntuarioIa(
     veterinario_nome: input.veterinario_nome?.trim() || null,
     crmv_responsavel: input.crmv_responsavel?.trim() || null,
     retencao_dias: input.retencao_dias ?? 90,
+    drive_mode: driveMode,
+    drive_folder_id: normalizedFolderId,
     updated_at: new Date().toISOString(),
   };
 
@@ -607,6 +787,149 @@ export async function listarPetsCadastro(): Promise<PetCadastro[]> {
   }
 }
 
+/** Cliente (tutor + pet) do cadastro geral `dados_cliente`. */
+export interface ClienteCadastroBusca {
+  id: number;
+  nome: string | null;
+  telefone: string | null;
+  nome_pet: string | null;
+  raca_pet: string | null;
+  porte_pet: string | null;
+}
+
+function mapearPetRow(p: any, tutor?: { nome?: string | null; telefone?: string | null }): PetCadastro {
+  return {
+    id: String(p.id),
+    nome: String(p.nome || 'Pet'),
+    especie: String(p.especie || 'canina'),
+    raca: p.raca ?? null,
+    sexo: p.sexo ?? 'macho',
+    idade: p.idade != null ? Number(p.idade) : null,
+    peso: p.peso != null ? Number(p.peso) : null,
+    data_nascimento: p.data_nascimento ?? null,
+    porte: p.porte ?? null,
+    castrado: Boolean(p.castrado),
+    microchip: p.microchip ?? null,
+    status: p.status ?? 'ativo',
+    image_url: p.image_url ?? null,
+    observacoes: p.observacoes ?? null,
+    tutor_id: p.tutor_id != null ? Number(p.tutor_id) : null,
+    tutor_nome: tutor?.nome ?? null,
+    tutor_telefone: tutor?.telefone ?? null,
+  };
+}
+
+/** Remove caracteres que quebram o filtro `.or()` do PostgREST. */
+function sanitizarTermoBusca(termo: string): string {
+  return termo.replace(/[,()*%\\:"']/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Busca pacientes por nome do pet, nome do tutor ou telefone.
+ * Consulta tanto os pets do prontuário (`pets`) quanto o cadastro geral de clientes
+ * (`dados_cliente`), para que clientes que ainda não têm prontuário também apareçam.
+ */
+export async function buscarPacientesProntuario(termoBruto: string): Promise<{
+  pets: PetCadastro[];
+  clientes: ClienteCadastroBusca[];
+}> {
+  const termo = sanitizarTermoBusca(termoBruto);
+  if (termo.length < 2) return { pets: [], clientes: [] };
+
+  const digitos = termoBruto.replace(/\D/g, '');
+  const pareceTelefone = digitos.length >= 4 && digitos.length >= termoBruto.replace(/\s/g, '').length - 4;
+
+  // Telefone: usa os 8 últimos dígitos (tolera DDI 55, DDD e o 9º dígito).
+  const filtrosCliente = pareceTelefone
+    ? [`telefone.ilike.%${digitos.length >= 8 ? digitos.slice(-8) : digitos}%`]
+    : [`nome.ilike.%${termo}%`, `nome_pet.ilike.%${termo}%`];
+
+  const { data: clientesRows, error: errCli } = await db
+    .from('dados_cliente')
+    .select('id, nome, telefone, nome_pet, raca_pet, porte_pet')
+    .or(filtrosCliente.join(','))
+    .order('id', { ascending: false })
+    .limit(30);
+
+  if (errCli) {
+    throw new Error(errCli.message || 'Falha ao buscar clientes cadastrados.');
+  }
+
+  const clientes: ClienteCadastroBusca[] = Array.isArray(clientesRows)
+    ? clientesRows.map((c: any) => ({
+        id: Number(c.id),
+        nome: c.nome ?? null,
+        telefone: c.telefone ?? null,
+        nome_pet: c.nome_pet ?? null,
+        raca_pet: c.raca_pet ?? null,
+        porte_pet: c.porte_pet ?? null,
+      }))
+    : [];
+
+  // Pets do prontuário: pelo nome do pet ou vinculados aos tutores encontrados.
+  const tutorIds = [...new Set(clientes.map((c) => c.id))];
+  const filtrosPet: string[] = [];
+  if (!pareceTelefone) filtrosPet.push(`nome.ilike.%${termo}%`);
+  if (tutorIds.length) filtrosPet.push(`tutor_id.in.(${tutorIds.join(',')})`);
+
+  let petsRows: any[] = [];
+  if (filtrosPet.length) {
+    const { data, error } = await db
+      .from('pets')
+      .select('*')
+      .or(filtrosPet.join(','))
+      .order('updated_at', { ascending: false })
+      .limit(30);
+    if (error) {
+      throw new Error(error.message || 'Falha ao buscar pets do prontuário.');
+    }
+    petsRows = Array.isArray(data) ? data : [];
+  }
+
+  // Completa nome/telefone dos tutores dos pets que não vieram na busca de clientes.
+  const clienteMap = new Map<number, { nome?: string | null; telefone?: string | null }>();
+  for (const c of clientes) clienteMap.set(c.id, { nome: c.nome, telefone: c.telefone });
+  const faltantes = [
+    ...new Set(
+      petsRows
+        .map((p) => (p.tutor_id != null ? Number(p.tutor_id) : null))
+        .filter((id): id is number => id != null && !clienteMap.has(id))
+    ),
+  ];
+  if (faltantes.length) {
+    const { data } = await db.from('dados_cliente').select('id, nome, telefone').in('id', faltantes);
+    if (Array.isArray(data)) {
+      for (const c of data) clienteMap.set(Number(c.id), { nome: c.nome, telefone: c.telefone });
+    }
+  }
+
+  const pets = petsRows.map((p) =>
+    mapearPetRow(p, p.tutor_id != null ? clienteMap.get(Number(p.tutor_id)) : undefined)
+  );
+
+  // Tutores que já têm pets reais aparecem pelos pets (um por pet); o cadastro só entra para quem
+  // ainda não tem nenhum, nunca com o resumo "Thor, Mel" de dados_cliente.nome_pet.
+  const tutoresComPet = new Set(petsRows.map((p) => (p.tutor_id != null ? Number(p.tutor_id) : null)));
+  return { pets, clientes: clientes.filter((c) => !tutoresComPet.has(c.id)) };
+}
+
+/** Procura um pet do prontuário já vinculado ao cliente (mesmo tutor e mesmo nome de pet). */
+export async function encontrarPetDoCliente(cliente: ClienteCadastroBusca): Promise<PetCadastro | null> {
+  const nomePet = cliente.nome_pet?.trim();
+  if (!nomePet) return null;
+
+  const { data, error } = await db
+    .from('pets')
+    .select('*')
+    .eq('tutor_id', cliente.id)
+    .ilike('nome', sanitizarTermoBusca(nomePet))
+    .order('updated_at', { ascending: false })
+    .limit(1);
+
+  if (error || !Array.isArray(data) || !data[0]) return null;
+  return mapearPetRow(data[0], { nome: cliente.nome, telefone: cliente.telefone });
+}
+
 export async function criarOuAtualizarPet(input: {
   id?: string;
   nome: string;
@@ -631,9 +954,6 @@ export async function criarOuAtualizarPet(input: {
       .insert({
         nome: input.tutor_nome.trim(),
         telefone: input.tutor_telefone?.trim() || null,
-        nome_pet: input.nome.trim(),
-        raca_pet: input.raca?.trim() || null,
-        porte_pet: input.porte?.trim() || null,
       })
       .select('id')
       .maybeSingle();
@@ -702,6 +1022,224 @@ export async function carregarProntuariosDoPet(petId: string): Promise<MedicalRe
   }
 
   return (data || []) as MedicalRecord[];
+}
+
+/** Cria uma nova consulta explicitamente (mesmo quando já existe outra em andamento). */
+export async function criarNovaConsulta(
+  petId: string,
+  input?: {
+    motivo_consulta?: string;
+    tipo_atendimento?: MedicalRecord['tipo_atendimento'];
+    veterinario?: string | null;
+    crmv_responsavel?: string | null;
+  }
+): Promise<MedicalRecord> {
+  const { data, error } = await db
+    .from('prontuarios')
+    .insert({
+      pet_id: petId,
+      motivo_consulta: input?.motivo_consulta?.trim() || 'Nova Consulta',
+      tipo_atendimento: input?.tipo_atendimento || 'consulta',
+      status: 'em_andamento',
+      veterinario: input?.veterinario?.trim() || null,
+      crmv_responsavel: input?.crmv_responsavel?.trim() || '',
+    })
+    .select('*')
+    .single();
+
+  if (error || !data) {
+    throw new Error(error?.message || 'Falha ao criar nova consulta.');
+  }
+
+  return data as MedicalRecord;
+}
+
+/** Exclui um prontuário e limpa arquivos armazenados localmente no bucket privado. */
+export async function excluirProntuario(recordId: string): Promise<void> {
+  const { data: rec } = await db
+    .from('prontuarios')
+    .select('anexos')
+    .eq('id', recordId)
+    .maybeSingle();
+
+  const anexos: ProntuarioAnexo[] = Array.isArray(rec?.anexos) ? rec.anexos : [];
+  const localPaths = anexos
+    .map((a) => a.url)
+    .filter((u): u is string => typeof u === 'string' && Boolean(u) && !isGoogleDriveStorageUrl(u));
+
+  const { error } = await db.from('prontuarios').delete().eq('id', recordId);
+  if (error) {
+    throw new Error(error.message || 'Falha ao excluir prontuário.');
+  }
+
+  if (localPaths.length > 0) {
+    await db.storage.from(MEDICAL_FILES_BUCKET).remove(localPaths).catch(() => null);
+  }
+}
+
+/** Remove um anexo específico do prontuário (e do Storage local se aplicável). */
+export async function removerAnexoDoProntuario(
+  recordId: string,
+  anexoId: string
+): Promise<ProntuarioAnexo[]> {
+  const { data: rec, error: readErr } = await db
+    .from('prontuarios')
+    .select('anexos')
+    .eq('id', recordId)
+    .maybeSingle();
+
+  if (readErr) {
+    throw new Error(readErr.message || 'Falha ao ler anexos do prontuário.');
+  }
+
+  const current: ProntuarioAnexo[] = Array.isArray(rec?.anexos) ? rec.anexos : [];
+  const target = current.find((a) => a.id === anexoId);
+  const next = current.filter((a) => a.id !== anexoId);
+
+  const { error: updateErr } = await db
+    .from('prontuarios')
+    .update({
+      anexos: next,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', recordId);
+
+  if (updateErr) {
+    throw new Error(updateErr.message || 'Falha ao remover anexo do prontuário.');
+  }
+
+  if (target?.url && !isGoogleDriveStorageUrl(target.url)) {
+    await db.storage.from(MEDICAL_FILES_BUCKET).remove([target.url]).catch(() => null);
+  }
+
+  await db
+    .from('prontuario_ia_drafts')
+    .delete()
+    .eq('prontuario_id', recordId)
+    .eq('audio_anexo_id', anexoId)
+    .catch(() => null);
+
+  return next;
+}
+
+/** Lista todos os rascunhos de IA vinculados a um pet (ordenados do mais recente ao mais antigo). */
+export async function listarRascunhosDoPet(petId: string): Promise<DraftRow[]> {
+  const { data, error } = await db
+    .from('prontuario_ia_drafts')
+    .select('*')
+    .eq('pet_id', petId)
+    .order('updated_at', { ascending: false })
+    .limit(50);
+
+  if (error) {
+    console.warn('[ProntuarioIA] Falha ao listar rascunhos do pet:', error.message);
+    return [];
+  }
+
+  return (data || []) as DraftRow[];
+}
+
+/** Visão global de um prontuário com dados do pet, tutor e status de IA. */
+export interface ProntuarioResumoGlobal {
+  record: MedicalRecord;
+  pet: PetCadastro | null;
+  drafts: DraftRow[];
+  readyDraftCount: number;
+  pendingDraftCount: number;
+  errorDraftCount: number;
+  latestErrorDraft: DraftRow | null;
+  latestReadyDraft: DraftRow | null;
+  audioCount: number;
+}
+
+export async function listarTodosProntuariosRecentes(limit = 100): Promise<ProntuarioResumoGlobal[]> {
+  const { data: recs, error: recErr } = await db
+    .from('prontuarios')
+    .select('*')
+    .order('updated_at', { ascending: false })
+    .limit(limit);
+
+  if (recErr) {
+    throw new Error(recErr.message || 'Falha ao carregar lista de prontuários.');
+  }
+
+  const records: MedicalRecord[] = Array.isArray(recs) ? (recs as MedicalRecord[]) : [];
+  if (records.length === 0) return [];
+
+  const petIds = [...new Set(records.map((r) => r.pet_id).filter(Boolean))];
+  const recordIds = records.map((r) => r.id);
+
+  const [petsRes, draftsRes] = await Promise.all([
+    petIds.length > 0
+      ? db.from('pets').select('*').in('id', petIds)
+      : Promise.resolve({ data: [] }),
+    recordIds.length > 0
+      ? db
+          .from('prontuario_ia_drafts')
+          .select('*')
+          .in('prontuario_id', recordIds)
+          .order('updated_at', { ascending: false })
+      : Promise.resolve({ data: [] }),
+  ]);
+
+  const petsRows: any[] = Array.isArray(petsRes?.data) ? petsRes.data : [];
+  const tutorIds = [
+    ...new Set(
+      petsRows
+        .map((p) => (p.tutor_id != null ? Number(p.tutor_id) : null))
+        .filter((id): id is number => id != null)
+    ),
+  ];
+
+  const { data: clientesRows } = tutorIds.length
+    ? await db.from('dados_cliente').select('id, nome, telefone').in('id', tutorIds)
+    : { data: [] };
+
+  const clienteMap = new Map<number, { nome?: string | null; telefone?: string | null }>();
+  if (Array.isArray(clientesRows)) {
+    for (const c of clientesRows) {
+      if (c?.id != null) {
+        clienteMap.set(Number(c.id), { nome: c.nome, telefone: c.telefone });
+      }
+    }
+  }
+
+  const petMap = new Map<string, PetCadastro>();
+  for (const p of petsRows) {
+    const tutor = p.tutor_id != null ? clienteMap.get(Number(p.tutor_id)) : undefined;
+    petMap.set(String(p.id), mapearPetRow(p, tutor));
+  }
+
+  const draftsByRecord = new Map<string, DraftRow[]>();
+  const allDrafts: DraftRow[] = Array.isArray(draftsRes?.data) ? (draftsRes.data as DraftRow[]) : [];
+  for (const d of allDrafts) {
+    const arr = draftsByRecord.get(d.prontuario_id) ?? [];
+    arr.push(d);
+    draftsByRecord.set(d.prontuario_id, arr);
+  }
+
+  return records.map((record) => {
+    const drafts = draftsByRecord.get(record.id) ?? [];
+    const readyDrafts = drafts.filter((d) => d.status === 'ready');
+    const pendingDrafts = drafts.filter((d) => d.status === 'pending');
+    const errorDrafts = drafts.filter((d) => d.status === 'error');
+    const anexos = Array.isArray(record.anexos) ? record.anexos : [];
+    const audioCount = anexos.filter(
+      (a) => a.type === 'audio' || a.origem === 'audio_consulta'
+    ).length;
+
+    return {
+      record,
+      pet: petMap.get(record.pet_id) ?? null,
+      drafts,
+      readyDraftCount: readyDrafts.length,
+      pendingDraftCount: pendingDrafts.length,
+      errorDraftCount: errorDrafts.length,
+      latestErrorDraft: errorDrafts[0] ?? null,
+      latestReadyDraft: readyDrafts[0] ?? null,
+      audioCount,
+    };
+  });
 }
 
 export async function atualizarProntuarioDireto(
@@ -880,6 +1418,7 @@ export async function listarConsentimentosDoPet(petId: string): Promise<Consenti
 export async function executarExpurgoRetencaoIa(dias = 90): Promise<{
   expurgados: number;
   audio_paths_para_remover: string[];
+  drive_file_ids_para_remover: string[];
 }> {
   const { data, error } = await db.rpc('expurgar_dados_ia_prontuario', {
     p_dias: dias,
@@ -892,14 +1431,26 @@ export async function executarExpurgoRetencaoIa(dias = 90): Promise<{
   const paths: string[] = Array.isArray(data?.audio_paths_para_remover)
     ? data.audio_paths_para_remover.filter(Boolean)
     : [];
+  const driveIds: string[] = Array.isArray(data?.drive_file_ids_para_remover)
+    ? data.drive_file_ids_para_remover.filter(Boolean)
+    : [];
 
   if (paths.length > 0) {
     await db.storage.from(MEDICAL_FILES_BUCKET).remove(paths).catch(() => null);
   }
 
+  if (driveIds.length > 0) {
+    await supabase.functions
+      .invoke(PRONTUARIO_GOOGLE_DRIVE_EDGE_FUNCTION, {
+        body: { action: 'delete_files', fileIds: driveIds },
+      })
+      .catch(() => null);
+  }
+
   return {
     expurgados: Number(data?.expurgados ?? 0),
     audio_paths_para_remover: paths,
+    drive_file_ids_para_remover: driveIds,
   };
 }
 
@@ -915,9 +1466,20 @@ export async function eliminarAudioTranscricaoDaConsulta(prontuarioId: string): 
   const paths: string[] = Array.isArray(data?.audio_paths_removidos)
     ? data.audio_paths_removidos.filter(Boolean)
     : [];
+  const driveIds: string[] = Array.isArray(data?.drive_file_ids_removidos)
+    ? data.drive_file_ids_removidos.filter(Boolean)
+    : [];
 
   if (paths.length > 0) {
     await db.storage.from(MEDICAL_FILES_BUCKET).remove(paths).catch(() => null);
+  }
+
+  if (driveIds.length > 0) {
+    await supabase.functions
+      .invoke(PRONTUARIO_GOOGLE_DRIVE_EDGE_FUNCTION, {
+        body: { action: 'delete_files', fileIds: driveIds },
+      })
+      .catch(() => null);
   }
 }
 

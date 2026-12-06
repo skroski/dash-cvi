@@ -4,6 +4,7 @@ import {
   BULARIO_PADRAO,
   calcularPosologiaItem,
   detectarRiscoMdr1PorRaca,
+  sanearRegraBulario,
   type RegraBulario,
   type EspeciePaciente,
   type ItemPrescricao,
@@ -102,33 +103,35 @@ export function useBulario(): UseBularioReturn {
       }
 
       if (Array.isArray(data) && data.length > 0) {
-        const mapeados: RegraBulario[] = data.map((r: any) => ({
-          slug: r.slug,
-          principio_ativo: r.principio_ativo,
-          nome_comercial_sugerido: r.nome_comercial_sugerido,
-          classe_terapeutica: r.classe_terapeutica,
-          tipo_padrao: r.tipo_padrao || 'industrializado',
-          icone_via: r.icone_via || 'oral',
-          especies_permitidas: r.especies_permitidas || ['canina', 'felina'],
-          especies_contraindicadas: r.especies_contraindicadas || [],
-          motivo_contraindicacao_especie: r.motivo_contraindicacao_especie,
-          risco_mdr1: Boolean(r.risco_mdr1),
-          mensagem_mdr1: r.mensagem_mdr1,
-          dose_padrao_mg_kg: Number(r.dose_padrao_mg_kg),
-          dose_min_mg_kg: Number(r.dose_min_mg_kg),
-          dose_max_mg_kg: Number(r.dose_max_mg_kg),
-          dose_toxica_mg_kg: r.dose_toxica_mg_kg !== null && r.dose_toxica_mg_kg !== undefined ? Number(r.dose_toxica_mg_kg) : null,
-          dose_felina_max_mg_kg: r.dose_felina_max_mg_kg !== null && r.dose_felina_max_mg_kg !== undefined ? Number(r.dose_felina_max_mg_kg) : null,
-          alerta_felino_especifico: r.alerta_felino_especifico,
-          frequencia_horas_padrao: Number(r.frequencia_horas_padrao) || 12,
-          duracao_dias_padrao: Number(r.duracao_dias_padrao) || 7,
-          condicao_alimentar: r.condicao_alimentar || 'com_alimento',
-          apresentacoes: Array.isArray(r.apresentacoes) ? r.apresentacoes : [],
-          interacoes_classes: r.interacoes_classes || [],
-          comorbidades_cautela: r.comorbidades_cautela || [],
-          orientacoes_padrao: r.orientacoes_padrao || 'Administrar conforme prescrição médica veterinária.',
-          palavras_chave: r.palavras_chave || [],
-        }));
+        const mapeados: RegraBulario[] = data.map((r: any) =>
+          sanearRegraBulario({
+            slug: r.slug,
+            principio_ativo: r.principio_ativo,
+            nome_comercial_sugerido: r.nome_comercial_sugerido,
+            classe_terapeutica: r.classe_terapeutica,
+            tipo_padrao: r.tipo_padrao || 'industrializado',
+            icone_via: r.icone_via || 'oral',
+            especies_permitidas: r.especies_permitidas || ['canina', 'felina'],
+            especies_contraindicadas: r.especies_contraindicadas || [],
+            motivo_contraindicacao_especie: r.motivo_contraindicacao_especie,
+            risco_mdr1: Boolean(r.risco_mdr1),
+            mensagem_mdr1: r.mensagem_mdr1,
+            dose_padrao_mg_kg: Number(r.dose_padrao_mg_kg),
+            dose_min_mg_kg: Number(r.dose_min_mg_kg),
+            dose_max_mg_kg: Number(r.dose_max_mg_kg),
+            dose_toxica_mg_kg: r.dose_toxica_mg_kg !== null && r.dose_toxica_mg_kg !== undefined ? Number(r.dose_toxica_mg_kg) : null,
+            dose_felina_max_mg_kg: r.dose_felina_max_mg_kg !== null && r.dose_felina_max_mg_kg !== undefined ? Number(r.dose_felina_max_mg_kg) : null,
+            alerta_felino_especifico: r.alerta_felino_especifico,
+            frequencia_horas_padrao: Number(r.frequencia_horas_padrao) || 12,
+            duracao_dias_padrao: Number(r.duracao_dias_padrao) || 7,
+            condicao_alimentar: r.condicao_alimentar || 'com_alimento',
+            apresentacoes: Array.isArray(r.apresentacoes) ? r.apresentacoes : [],
+            interacoes_classes: r.interacoes_classes || [],
+            comorbidades_cautela: r.comorbidades_cautela || [],
+            orientacoes_padrao: r.orientacoes_padrao || 'Administrar conforme prescrição médica veterinária.',
+            palavras_chave: r.palavras_chave || [],
+          })
+        );
         setMedicamentos(mapeados);
         setTotalNoBanco(mapeados.length);
       } else {

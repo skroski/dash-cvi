@@ -5,7 +5,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { useAuth } from '@/context/AuthContext';
+import { usePerfilFila } from '@/hooks/useFila';
 import { useFilaConfig } from '@/hooks/useFilaConfig';
 import type { FilaConfig } from '@/types/filaConfig';
 import AparenciaTab from './config/AparenciaTab';
@@ -19,7 +19,7 @@ import WhatsappTab from './config/WhatsappTab';
  * Mudanças valem em todas as telas abertas assim que salvas. Só gestor altera (a RLS confere no banco).
  */
 export default function QueueConfigDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (aberto: boolean) => void }) {
-  const { isGestor } = useAuth();
+  const { isGestor } = usePerfilFila();
   const { config, atualizar } = useFilaConfig();
   const [rascunho, setRascunho] = useState<FilaConfig>(config);
   const base = useRef(JSON.stringify(config));

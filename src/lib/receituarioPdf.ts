@@ -37,6 +37,8 @@ export const ROTULO_MODALIDADE_ASSINATURA: Record<ModalidadeAssinatura, string> 
 export const MODALIDADE_ASSINATURA_PADRAO: ModalidadeAssinatura = 'assinatura_eletronica_crmv';
 
 export interface DadosEmissaoReceituario {
+  /** Id da receita no banco; usado para registrar os envios por WhatsApp. */
+  prescricaoId?: string | null;
   codigoVerificacao: string;
   clinicaNome: string;
   clinicaLogoUrl?: string | null;
@@ -594,26 +596,88 @@ export function imprimirOuExportarReceituarioPdf(dados: DadosEmissaoReceituario)
   }, 60_000);
 }
 
+/** Deixa só dígitos e põe o DDI 55 em números brasileiros sem código do país. */
+export function telefoneParaWhatsapp(telefone?: string | null): string {
+  const digitos = (telefone || '').split('@')[0].replace(/\D/g, '');
+  return digitos.length === 10 || digitos.length === 11 ? `55${digitos}` : digitos;
+}
+
+/** DDI + DDD + número: de 12 a 15 dígitos (limite do padrão E.164). */
+export function telefoneWhatsappValido(numero: string): boolean {
+  return numero.length >= 12 && numero.length <= 15;
+}
+
+/** Linha de `receituario_prescricoes` com o necessário para remontar o documento. */
+export interface RegistroReceita {
+  id: string;
+  codigo_verificacao: string;
+  paciente_snapshot: PacienteContexto;
+  veterinario_nome: string;
+  veterinario_crmv: string;
+  hipotese_diagnostica?: string | null;
+  itens_prescricao: ItemPrescricao[];
+  cronograma?: SlotCronograma[] | null;
+  observacoes_gerais?: string | null;
+  modalidade_assinatura: ModalidadeAssinatura;
+  hash_sha256: string;
+  assinado_em: string;
+}
+
+/** Remonta uma receita já emitida, para reimprimir ou reenviar exatamente o que foi assinado. */
+export function montarDadosDoHistorico(
+  registro: RegistroReceita,
+  clinica: { nome: string; logoUrl?: string | null; origem: string }
+): DadosEmissaoReceituario {
+  return {
+    prescricaoId: registro.id,
+    codigoVerificacao: registro.codigo_verificacao,
+    clinicaNome: clinica.nome,
+    clinicaLogoUrl: clinica.logoUrl,
+    veterinarioNome: registro.veterinario_nome,
+    veterinarioCrmv: registro.veterinario_crmv,
+    modalidadeAssinatura: registro.modalidade_assinatura,
+    hashSha256: registro.hash_sha256,
+    assinadoEmIso: registro.assinado_em,
+    urlValidacaoPublica: `${clinica.origem}/validar-receita/${registro.codigo_verificacao}`,
+    paciente: registro.paciente_snapshot,
+    hipoteseDiagnostica: registro.hipotese_diagnostica,
+    itens: registro.itens_prescricao,
+    cronograma: registro.cronograma || [],
+    observacoesGerais: registro.observacoes_gerais,
+  };
+}
+
 /** Monta mensagem amigável e estruturada com o cronograma visual para envio ao WhatsApp do tutor. */
 export function montarResumoWhatsappTutor(dados: DadosEmissaoReceituario): string {
-  const linhasItens = dados.itens.map(
-    (it, i) =>
-      `${i + 1}. *${it.nome_comercial_sugerido}* (${it.principio_ativo})\n` +
-      `   • Dose: *${it.posologia.quantidade_por_tomada}* a cada *${it.posologia.frequencia_horas}h* por *${it.posologia.duracao_dias} dias*\n` +
-      `   • Cuidado: ${it.orientacoes_tutor}`
-  );
+  const linhasItens = dados.itens.map((it, i) => {
+    const principio = (it.principio_ativo || '').trim();
+    const nome = (it.nome_comercial_sugerido || '').trim() || principio;
+    const dias = it.posologia.duracao_dias;
+    const alimento = ROTULO_CONDICAO_ALIMENTAR[it.condicao_alimentar];
+    const orientacoes = (it.orientacoes_tutor || '').trim();
+    return [
+      `${i + 1}. *${nome}*${principio && principio !== nome ? ` (${principio})` : ''}`,
+      `   • Dose: *${it.posologia.quantidade_por_tomada}* a cada *${it.posologia.frequencia_horas}h* por *${dias} ${dias === 1 ? 'dia' : 'dias'}*`,
+      alimento ? `   • Alimentação: ${alimento}` : '',
+      orientacoes ? `   • Cuidado: ${orientacoes}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  });
 
   const linhasHorarios = dados.cronograma.map(
     (s) =>
       `⏰ *${s.horario}* (${s.rotulo_periodo}): ${s.itens.map((i) => `${i.nome_exibicao} [${i.quantidade_por_tomada}]`).join(' + ')}`
   );
+  const observacoes = (dados.observacoesGerais || '').trim();
 
   return (
     `🐾 *Receituário Veterinário — ${dados.clinicaNome}*\n` +
-    `Paciente: *${dados.paciente.nome}* (${dados.paciente.peso_kg} kg)\n` +
+    `Paciente: *${dados.paciente.nome}* (${String(dados.paciente.peso_kg).replace('.', ',')} kg)\n` +
     `Médico(a) Veterinário(a): *${dados.veterinarioNome}* (${dados.veterinarioCrmv})\n\n` +
     `💊 *Itens Prescritos:*\n${linhasItens.join('\n\n')}\n\n` +
     (linhasHorarios.length > 0 ? `📅 *Grade de Horários Sugerida:*\n${linhasHorarios.join('\n')}\n\n` : '') +
+    (observacoes ? `📝 *Observações:*\n${observacoes}\n\n` : '') +
     `🔒 *Código de Validação:* ${dados.codigoVerificacao}\n` +
     `Valide online em: ${dados.urlValidacaoPublica}`
   );

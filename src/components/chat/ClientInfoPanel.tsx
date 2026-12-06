@@ -1,20 +1,17 @@
 
-import React, { useState, useEffect } from 'react';
-import { User, Edit3, Save, X } from 'lucide-react';
+import React from 'react';
+import { User } from 'lucide-react';
 import UserAvatar from '@/components/shared/UserAvatar';
 import { Card } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { Input } from '@/components/ui/input';
-import { Button } from '@/components/ui/button';
-import { supabase } from '@/integrations/supabase/client';
-import { toast } from 'sonner';
 import { Conversation } from '@/types/chat';
 import GroupInfoPanel from './GroupInfoPanel';
 import PendenciasSection from '@/components/pendencias/PendenciasSection';
 import TagPicker from '@/components/tags/TagPicker';
 import TagBadge from '@/components/tags/TagBadge';
 import { useTags } from '@/hooks/useTags';
+import PetsSection from '@/components/pets/PetsSection';
 
 interface ClientInfoPanelProps {
   selectedChat: string | null;
@@ -24,61 +21,9 @@ interface ClientInfoPanelProps {
 }
 
 const ClientInfoPanel = ({ selectedChat, selectedConversation, onConversationUpdate, updateConversationLocal }: ClientInfoPanelProps) => {
-  const [isEditingPet, setIsEditingPet] = useState(false);
-  const [petName, setPetName] = useState('');
-  const [petType, setPetType] = useState('');
-  const [petBreed, setPetBreed] = useState('');
-
   const { tagsPorCliente, unassignTag } = useTags();
   const clientId = selectedConversation?.clientData?.id ?? null;
   const clientTags = clientId ? tagsPorCliente.get(clientId) || [] : [];
-
-  useEffect(() => {
-    if (selectedConversation) {
-      setPetName(selectedConversation.petName === 'Não informado' ? '' : selectedConversation.petName || '');
-      setPetType(selectedConversation.petType === 'Não informado' ? '' : selectedConversation.petType || '');
-      setPetBreed(selectedConversation.petBreed === 'Não informado' ? '' : selectedConversation.petBreed || '');
-      setIsEditingPet(false);
-    }
-  }, [selectedConversation]);
-
-  const handleCVI = async () => {
-    if (!selectedConversation) return;
-
-    try {
-      const query = supabase
-        .from('dados_cliente')
-        .update({
-          nome_pet: petName || null,
-          porte_pet: petType || null,
-          raca_pet: petBreed || null,
-        });
-
-      const { error } = selectedConversation.clientData?.id
-        ? await query.eq('id', selectedConversation.clientData.id)
-        : await query.eq('sessionid', selectedConversation.sessionId);
-
-      if (error) throw error;
-
-      if (updateConversationLocal) {
-        updateConversationLocal(selectedConversation.id, {
-          petName: petName || 'Não informado',
-          petType: petType || 'Não informado',
-          petBreed: petBreed || 'Não informado',
-        });
-      }
-
-      toast.success("Pet atualizado", { description: "As informações do pet foram atualizadas com sucesso." });
-
-      if (onConversationUpdate) {
-        onConversationUpdate();
-      }
-      setIsEditingPet(false);
-    } catch (error) {
-      console.error('Erro ao salvar dados do pet:', error);
-      toast.error("Erro ao salvar", { description: "Não foi possível atualizar os dados do pet no banco de dados." });
-    }
-  };
 
   if (!selectedChat) {
     return (
@@ -158,64 +103,21 @@ const ClientInfoPanel = ({ selectedChat, selectedConversation, onConversationUpd
             </TabsContent>
             
             <TabsContent value="pet" className="mt-4 space-y-4">
-              <div className="flex justify-end mb-2">
-                {isEditingPet ? (
-                  <div className="flex gap-2">
-                    <Button size="sm" onClick={handleCVI} className="gap-1">
-                      <Save className="h-4 w-4" />
-                      Salvar
-                    </Button>
-                    <Button size="sm" variant="outline" onClick={() => setIsEditingPet(false)} className="gap-1">
-                      <X className="h-4 w-4" />
-                      Cancelar
-                    </Button>
-                  </div>
-                ) : (
-                  <Button size="sm" variant="outline" onClick={() => setIsEditingPet(true)} className="gap-1">
-                    <Edit3 className="h-4 w-4" />
-                    Editar Pet
-                  </Button>
-                )}
-              </div>
-
-              <Card className="p-4">
-                <h3 className="mb-2 text-sm font-medium text-muted-foreground">Nome do Pet</h3>
-                {isEditingPet ? (
-                  <Input 
-                    value={petName} 
-                    onChange={e => setPetName(e.target.value)} 
-                    placeholder="Ex: Rex"
-                  />
-                ) : (
-                  <p>{selectedConversation?.petName || 'Não informado'}</p>
-                )}
-              </Card>
-              
-              <Card className="p-4">
-                <h3 className="mb-2 text-sm font-medium text-muted-foreground">Porte</h3>
-                {isEditingPet ? (
-                  <Input 
-                    value={petType} 
-                    onChange={e => setPetType(e.target.value)} 
-                    placeholder="Ex: Pequeno, Médio, Grande"
-                  />
-                ) : (
-                  <p>{selectedConversation?.petType || 'Não informado'}</p>
-                )}
-              </Card>
-              
-              <Card className="p-4">
-                <h3 className="mb-2 text-sm font-medium text-muted-foreground">Raça</h3>
-                {isEditingPet ? (
-                  <Input 
-                    value={petBreed} 
-                    onChange={e => setPetBreed(e.target.value)} 
-                    placeholder="Ex: Labrador, Poodle, Vira-lata"
-                  />
-                ) : (
-                  <p>{selectedConversation?.petBreed || 'Não informado'}</p>
-                )}
-              </Card>
+              {clientId ? (
+                <PetsSection
+                  tutorId={Number(clientId)}
+                  tutorNome={selectedConversation?.name}
+                  tutorTelefone={selectedConversation?.phone}
+                  onAlterado={onConversationUpdate}
+                  compacto
+                />
+              ) : (
+                <Card className="p-4">
+                  <p className="text-sm text-muted-foreground">
+                    Os pets aparecem aqui depois que o assistente ou a equipe criar o cadastro do tutor.
+                  </p>
+                </Card>
+              )}
             </TabsContent>
 
             <TabsContent value="pendencias" className="mt-4">

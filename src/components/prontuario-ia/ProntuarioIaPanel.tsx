@@ -18,10 +18,17 @@ import {
   Loader2,
   ExternalLink,
   Trash2,
+  Cloud,
+  FolderOpen,
+  RefreshCw,
   Activity,
   Stethoscope,
   ClipboardList,
   BedDouble,
+  Play,
+  Volume2,
+  Eye,
+  Clock,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -32,6 +39,14 @@ import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import {
   type AnamnesisData,
   type PhysicalExamData,
   type ProntuarioIaDiagnostico,
@@ -39,6 +54,7 @@ import {
   type ProntuarioIaResult,
   type ProntuarioAnexo,
   type ProntuarioIaPorts,
+  type DraftRow,
   TERMO_CONSENTIMENTO_IA_TEXTO,
   TERMO_CONSENTIMENTO_IA_VERSAO,
   TERMO_CONSENTIMENTO_IA_OPERADORES,
@@ -50,6 +66,13 @@ function formatDuration(seconds: number): string {
   const m = Math.floor(seconds / 60);
   const s = seconds % 60;
   return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+function formatBytesMb(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0,0 MB';
+  const mb = bytes / (1024 * 1024);
+  if (mb < 0.1) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${mb.toFixed(1).replace('.', ',')} MB`;
 }
 
 // ─── Subcomponente: EvidenceTooltip (Seção 9.4) ──────────────────────────────
@@ -81,6 +104,7 @@ export function RecordingControl({
   disabled,
   isRecording,
   duration,
+  recordingSizeBytes = 0,
   consentAccepted,
   onConsentChange,
   onStartRecording,
@@ -91,6 +115,7 @@ export function RecordingControl({
   disabled: boolean;
   isRecording: boolean;
   duration: number;
+  recordingSizeBytes?: number;
   consentAccepted: boolean;
   onConsentChange: (checked: boolean) => void;
   onStartRecording: () => void;
@@ -144,12 +169,17 @@ export function RecordingControl({
               <span className="absolute inset-0 rounded-full bg-destructive/20 animate-ping" />
               <Mic className="h-8 w-8 text-destructive relative z-10" aria-hidden="true" />
             </div>
-            <p
-              className="font-mono text-2xl font-black text-foreground"
-              aria-live="polite"
-            >
-              {formatDuration(duration)}
-            </p>
+            <div className="text-center space-y-1">
+              <p
+                className="font-mono text-2xl font-black text-foreground"
+                aria-live="polite"
+              >
+                {formatDuration(duration)}
+              </p>
+              <p className="text-[11px] text-muted-foreground">
+                Tamanho atual: <strong>{formatBytesMb(recordingSizeBytes)}</strong> (limite 25 MB · áudio otimizado 32 kbps)
+              </p>
+            </div>
             <div className="flex gap-2 w-full">
               <Button
                 type="button"
@@ -270,7 +300,7 @@ export function ProcessingStatus({
     kind === 'uploading'
       ? 'Enviando o áudio com segurança…'
       : kind === 'processing'
-      ? 'A IA está ouvindo a consulta e preenchendo o rascunho… (cerca de 30 s)'
+      ? 'A IA está transcrevendo e estruturando o prontuário…'
       : 'Salvando o prontuário…';
 
   return (
@@ -281,8 +311,9 @@ export function ProcessingStatus({
     >
       <Loader2 className="h-7 w-7 animate-spin text-primary" aria-hidden="true" />
       <p className="text-xs font-semibold text-foreground">{label}</p>
-      <p className="text-[11px] text-muted-foreground">
-        Mantenha esta tela aberta até o rascunho aparecer.
+      <p className="text-[11px] text-muted-foreground max-w-md">
+        Áudios curtos levam ~15 s; consultas longas (15–45 min) podem levar 1–3 minutos. Mesmo que
+        você troque de aba, o rascunho ficará salvo nesta consulta assim que ficar pronto.
       </p>
     </div>
   );
@@ -1160,62 +1191,312 @@ function AnexoIcon({ type }: { type: ProntuarioAnexo['type'] }) {
   }
 }
 
+function isSafeGoogleDriveWebLink(url?: string | null): url is string {
+  return typeof url === 'string' && /^https:\/\/drive\.google\.com\//i.test(url.trim());
+}
+
 export function AnexosList({
   anexos,
+  drafts = [],
+  driveFolderUrl,
+  syncingDrive,
+  isBusy = false,
   onOpenAnexo,
+  onResolveAudioUrl,
+  onReprocessAnexo,
+  onOpenDraft,
+  onRemoveAnexo,
+  onSyncGoogleDrive,
   onDeleteAudioTranscripts,
 }: {
   anexos: ProntuarioAnexo[];
+  drafts?: DraftRow[];
+  driveFolderUrl?: string | null;
+  syncingDrive?: boolean;
+  isBusy?: boolean;
   onOpenAnexo: (anexo: ProntuarioAnexo) => void;
+  onResolveAudioUrl?: (anexo: ProntuarioAnexo) => Promise<string>;
+  onReprocessAnexo?: (anexo: ProntuarioAnexo) => void;
+  onOpenDraft?: (draft: DraftRow) => void;
+  onRemoveAnexo?: (anexo: ProntuarioAnexo) => Promise<void>;
+  onSyncGoogleDrive?: () => void;
   onDeleteAudioTranscripts?: () => void;
 }) {
+  const [playingId, setPlayingId] = useState<string | null>(null);
+  const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
+  const [audioUrls, setAudioUrls] = useState<Record<string, string>>({});
+  const [confirmRemoveAnexo, setConfirmRemoveAnexo] = useState<ProntuarioAnexo | null>(null);
+  const [removingAnexo, setRemovingAnexo] = useState(false);
+
   const hasAudioOrTranscript = anexos.some(
-    (a) => a.type === 'audio' || a.type === 'transcript' || a.origem === 'audio_consulta' || a.origem === 'transcricao'
+    (a) =>
+      a.type === 'audio' ||
+      a.type === 'transcript' ||
+      a.origem === 'audio_consulta' ||
+      a.origem === 'transcricao'
   );
 
-  if (anexos.length === 0) {
-    return (
-      <p className="text-xs text-muted-foreground py-2">
-        Nenhum arquivo anexado a este prontuário ainda.
-      </p>
-    );
+  const draftByAnexoId = new Map<string, DraftRow>();
+  for (const d of drafts) {
+    if (d.audio_anexo_id && !draftByAnexoId.has(d.audio_anexo_id)) {
+      draftByAnexoId.set(d.audio_anexo_id, d);
+    }
   }
+
+  const handleTogglePlay = async (anexo: ProntuarioAnexo) => {
+    if (playingId === anexo.id) {
+      setPlayingId(null);
+      return;
+    }
+    if (audioUrls[anexo.id]) {
+      setPlayingId(anexo.id);
+      return;
+    }
+    if (!onResolveAudioUrl) return;
+    setLoadingAudioId(anexo.id);
+    try {
+      const url = await onResolveAudioUrl(anexo);
+      setAudioUrls((prev) => ({ ...prev, [anexo.id]: url }));
+      setPlayingId(anexo.id);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Não foi possível carregar o áudio.');
+    } finally {
+      setLoadingAudioId(null);
+    }
+  };
+
+  const handleConfirmRemove = async () => {
+    if (!confirmRemoveAnexo || !onRemoveAnexo) return;
+    setRemovingAnexo(true);
+    try {
+      await onRemoveAnexo(confirmRemoveAnexo);
+      if (playingId === confirmRemoveAnexo.id) setPlayingId(null);
+      setConfirmRemoveAnexo(null);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Falha ao remover anexo.');
+    } finally {
+      setRemovingAnexo(false);
+    }
+  };
 
   return (
     <div className="space-y-2.5">
-      <ul className="space-y-1.5">
-        {anexos.map((a) => (
-          <li
-            key={a.id}
-            className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-3 py-2"
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <AnexoIcon type={a.type} />
-              <div className="min-w-0">
-                <p className="text-xs font-medium truncate">{a.name}</p>
-                <p className="text-[10px] text-muted-foreground">
-                  {a.origem === 'audio_consulta'
-                    ? 'Áudio da consulta'
-                    : a.origem === 'transcricao'
-                    ? 'Transcrição IA'
-                    : 'Upload manual'}{' '}
-                  · {new Date(a.uploadedAt).toLocaleString('pt-BR')}
-                </p>
-              </div>
-            </div>
+      {(isSafeGoogleDriveWebLink(driveFolderUrl) || onSyncGoogleDrive) && (
+        <div className="flex flex-wrap items-center gap-1.5 pb-1">
+          {isSafeGoogleDriveWebLink(driveFolderUrl) ? (
+            <Button
+              asChild
+              variant="outline"
+              size="sm"
+              className="h-7 px-2.5 text-[11px] gap-1.5"
+            >
+              <a href={driveFolderUrl} target="_blank" rel="noopener noreferrer">
+                <FolderOpen className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                Abrir pasta no Google Drive
+              </a>
+            </Button>
+          ) : null}
+          {onSyncGoogleDrive ? (
             <Button
               type="button"
-              size="sm"
               variant="ghost"
-              onClick={() => onOpenAnexo(a)}
-              className="h-7 px-2 text-xs gap-1 shrink-0"
+              size="sm"
+              disabled={Boolean(syncingDrive)}
+              onClick={onSyncGoogleDrive}
+              className="h-7 px-2.5 text-[11px] gap-1.5"
             >
-              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-              Abrir
+              <RefreshCw
+                className={`h-3.5 w-3.5 text-primary ${syncingDrive ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              {syncingDrive ? 'Enviando ao Drive…' : 'Salvar no Google Drive'}
             </Button>
-          </li>
-        ))}
-      </ul>
+          ) : null}
+        </div>
+      )}
+
+      {anexos.length === 0 ? (
+        <p className="text-xs text-muted-foreground py-2">
+          Nenhum arquivo anexado a este prontuário ainda.
+        </p>
+      ) : (
+        <ul className="space-y-2">
+          {anexos.map((a) => {
+            const onDrive = Boolean(a.driveFileId || a.url?.startsWith('gdrive://'));
+            const driveLink = isSafeGoogleDriveWebLink(a.driveWebViewLink)
+              ? a.driveWebViewLink
+              : null;
+            const isAudio = a.type === 'audio' || a.origem === 'audio_consulta';
+            const linkedDraft = draftByAnexoId.get(a.id);
+
+            return (
+              <li
+                key={a.id}
+                className="rounded-md border border-border bg-muted/30 px-3 py-2.5 space-y-2"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <div className="mt-0.5">
+                      <AnexoIcon type={a.type} />
+                    </div>
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="text-xs font-medium truncate max-w-[180px]" title={a.name}>
+                          {a.name}
+                        </p>
+                        {onDrive ? (
+                          <Badge
+                            variant="secondary"
+                            className="h-4 px-1.5 text-[9px] gap-1 shrink-0 font-medium"
+                            title="Arquivado no Google Drive"
+                          >
+                            <Cloud className="h-2.5 w-2.5 text-primary" aria-hidden="true" />
+                            Drive
+                          </Badge>
+                        ) : null}
+                        {linkedDraft?.status === 'ready' ? (
+                          <Badge className="h-4 px-1.5 text-[9px] bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/30 hover:bg-amber-500/20">
+                            Rascunho pronto
+                          </Badge>
+                        ) : linkedDraft?.status === 'error' ? (
+                          <Badge variant="destructive" className="h-4 px-1.5 text-[9px]">
+                            Erro IA
+                          </Badge>
+                        ) : linkedDraft?.status === 'pending' ? (
+                          <Badge variant="secondary" className="h-4 px-1.5 text-[9px]">
+                            Processando…
+                          </Badge>
+                        ) : linkedDraft?.status === 'committed' ? (
+                          <Badge className="h-4 px-1.5 text-[9px] bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20">
+                            Salvo na ficha
+                          </Badge>
+                        ) : null}
+                      </div>
+                      <p className="text-[10px] text-muted-foreground">
+                        {a.origem === 'audio_consulta'
+                          ? 'Áudio da consulta'
+                          : a.origem === 'transcricao'
+                          ? 'Transcrição IA'
+                          : a.origem === 'ficha_clinica'
+                          ? 'Ficha clínica assinada'
+                          : 'Upload manual'}{' '}
+                        · {new Date(a.uploadedAt).toLocaleString('pt-BR')}
+                      </p>
+                      {linkedDraft?.status === 'error' && linkedDraft.error_message ? (
+                        <p className="text-[10px] text-destructive leading-snug">
+                          {linkedDraft.error_message}
+                        </p>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  {isAudio && onResolveAudioUrl ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={playingId === a.id ? 'secondary' : 'outline'}
+                      disabled={loadingAudioId === a.id}
+                      onClick={() => void handleTogglePlay(a)}
+                      className="h-7 px-2 text-[11px] gap-1"
+                    >
+                      {loadingAudioId === a.id ? (
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      ) : playingId === a.id ? (
+                        <Volume2 className="h-3 w-3 text-primary" aria-hidden="true" />
+                      ) : (
+                        <Play className="h-3 w-3 text-primary" aria-hidden="true" />
+                      )}
+                      {playingId === a.id ? 'Fechar player' : 'Ouvir'}
+                    </Button>
+                  ) : null}
+
+                  {linkedDraft?.status === 'ready' && onOpenDraft ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="default"
+                      disabled={isBusy}
+                      onClick={() => onOpenDraft(linkedDraft)}
+                      className="h-7 px-2 text-[11px] gap-1"
+                    >
+                      <Eye className="h-3 w-3" aria-hidden="true" />
+                      Revisar rascunho
+                    </Button>
+                  ) : null}
+
+                  {isAudio && onReprocessAnexo ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={linkedDraft?.status === 'error' ? 'default' : 'outline'}
+                      disabled={isBusy}
+                      onClick={() => onReprocessAnexo(a)}
+                      className="h-7 px-2 text-[11px] gap-1"
+                      title="Reenviar este áudio já salvo para transcrição e extração por IA"
+                    >
+                      <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                      {linkedDraft ? 'Processar novamente' : 'Processar com IA'}
+                    </Button>
+                  ) : null}
+
+                  {driveLink ? (
+                    <Button
+                      asChild
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2 text-[11px] gap-1"
+                      title="Ver diretamente no Google Drive"
+                    >
+                      <a href={driveLink} target="_blank" rel="noopener noreferrer">
+                        <Cloud className="h-3 w-3 text-primary" aria-hidden="true" />
+                        Drive
+                      </a>
+                    </Button>
+                  ) : null}
+
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => onOpenAnexo(a)}
+                    className="h-7 px-2 text-[11px] gap-1"
+                  >
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    Abrir
+                  </Button>
+
+                  {onRemoveAnexo ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={isBusy}
+                      onClick={() => setConfirmRemoveAnexo(a)}
+                      className="h-7 px-2 text-[11px] text-destructive hover:text-destructive gap-1 ml-auto"
+                      title="Remover este arquivo"
+                    >
+                      <Trash2 className="h-3 w-3" aria-hidden="true" />
+                    </Button>
+                  ) : null}
+                </div>
+
+                {playingId === a.id && audioUrls[a.id] ? (
+                  <div className="pt-1">
+                    <audio
+                      controls
+                      src={audioUrls[a.id]}
+                      className="w-full h-9"
+                      preload="metadata"
+                    />
+                  </div>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      )}
 
       {hasAudioOrTranscript && onDeleteAudioTranscripts ? (
         <Button
@@ -1229,6 +1510,41 @@ export function AnexosList({
           Eliminar áudio e transcrição desta consulta (Direito do Titular LGPD)
         </Button>
       ) : null}
+
+      <Dialog
+        open={Boolean(confirmRemoveAnexo)}
+        onOpenChange={(open) => {
+          if (!open && !removingAnexo) setConfirmRemoveAnexo(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Remover arquivo anexo?</DialogTitle>
+            <DialogDescription>
+              O arquivo &ldquo;{confirmRemoveAnexo?.name}&rdquo; será removido desta consulta e do
+              armazenamento interno. Os dados clínicos já salvos no prontuário não são alterados.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={removingAnexo}
+              onClick={() => setConfirmRemoveAnexo(null)}
+            >
+              Cancelar
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={removingAnexo}
+              onClick={() => void handleConfirmRemove()}
+            >
+              {removingAnexo ? 'Removendo…' : 'Remover arquivo'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -1239,12 +1555,24 @@ export interface ProntuarioIaPanelProps {
   petId: string | null;
   recordId?: string | null;
   anexos?: ProntuarioAnexo[] | null;
+  drafts?: DraftRow[];
+  externalAction?: {
+    id: number;
+    type: 'open_draft' | 'reprocess_anexo';
+    draft?: DraftRow;
+    anexo?: ProntuarioAnexo;
+  } | null;
+  driveFolderUrl?: string | null;
+  syncingDrive?: boolean;
   config?: Partial<ProntuarioIaConfigRow> | null;
   ports?: ProntuarioIaPorts;
   consentAlreadyRegistered?: boolean;
   onRegisterConsent?: () => Promise<void>;
   onCommitted?: () => void;
+  onDraftChanged?: () => void;
   onAnexoUploaded?: (anexo: ProntuarioAnexo) => void;
+  onRemoveAnexo?: (anexo: ProntuarioAnexo) => Promise<void>;
+  onSyncGoogleDrive?: () => void;
   onEliminateAudioTranscript?: () => Promise<void>;
 }
 
@@ -1252,12 +1580,19 @@ export function ProntuarioIaPanel({
   petId,
   recordId,
   anexos: initialAnexos,
+  drafts = [],
+  externalAction = null,
+  driveFolderUrl,
+  syncingDrive,
   config,
   ports,
   consentAlreadyRegistered = false,
   onRegisterConsent,
   onCommitted,
+  onDraftChanged,
   onAnexoUploaded,
+  onRemoveAnexo,
+  onSyncGoogleDrive,
   onEliminateAudioTranscript,
 }: ProntuarioIaPanelProps) {
   const ia = useProntuarioIa(petId, {
@@ -1275,10 +1610,43 @@ export function ProntuarioIaPanel({
 
   const [consentAccepted, setConsentAccepted] = useState(consentAlreadyRegistered);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
+  const lastHandledActionIdRef = React.useRef<number>(0);
+  const onDraftChangedRef = React.useRef(onDraftChanged);
+  onDraftChangedRef.current = onDraftChanged;
+  const prevStateKindRef = React.useRef(ia.state.kind);
 
   useEffect(() => {
     setConsentAccepted(consentAlreadyRegistered);
   }, [consentAlreadyRegistered, petId]);
+
+  // Notifica a página pai apenas quando ia.state.kind muda de fato (evita loop de re-render).
+  useEffect(() => {
+    const prev = prevStateKindRef.current;
+    prevStateKindRef.current = ia.state.kind;
+    if (
+      prev !== ia.state.kind &&
+      (ia.state.kind === 'processing' ||
+        ia.state.kind === 'ready' ||
+        ia.state.kind === 'error' ||
+        ia.state.kind === 'committed')
+    ) {
+      onDraftChangedRef.current?.();
+    }
+  }, [ia.state.kind]);
+
+  // Permite disparar abertura de rascunho ou reprocessamento a partir de outras abas (ex: Todos os Prontuários / Ficha)
+  const openExistingDraftFn = ia.openExistingDraft;
+  const reprocessAnexoFn = ia.reprocessAnexo;
+  useEffect(() => {
+    if (!externalAction || externalAction.id === lastHandledActionIdRef.current) return;
+    lastHandledActionIdRef.current = externalAction.id;
+
+    if (externalAction.type === 'open_draft' && externalAction.draft) {
+      openExistingDraftFn(externalAction.draft);
+    } else if (externalAction.type === 'reprocess_anexo' && externalAction.anexo) {
+      void reprocessAnexoFn(externalAction.anexo, recordId);
+    }
+  }, [externalAction, openExistingDraftFn, reprocessAnexoFn, recordId]);
 
   const ensureConsentSaved = async () => {
     if (!consentAlreadyRegistered && onRegisterConsent) {
@@ -1301,6 +1669,15 @@ export function ProntuarioIaPanel({
       await ia.processAudioFile(file);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Falha ao processar arquivo de áudio.');
+    }
+  };
+
+  const handleReprocessAnexo = async (anexo: ProntuarioAnexo) => {
+    try {
+      await ensureConsentSaved();
+      await ia.reprocessAnexo(anexo, recordId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Falha ao reprocessar o áudio.');
     }
   };
 
@@ -1331,14 +1708,35 @@ export function ProntuarioIaPanel({
     ia.state.kind === 'processing' ||
     ia.state.kind === 'committing';
 
+  const readyDrafts = drafts.filter((d) => d.status === 'ready');
+  const pendingDrafts = drafts.filter((d) => d.status === 'pending');
+  const errorDrafts = drafts.filter((d) => d.status === 'error');
+
+  const findAnexoForDraft = (draft: DraftRow): ProntuarioAnexo | null => {
+    const fromList = anexos.find((a) => a.id === draft.audio_anexo_id);
+    if (fromList) return fromList;
+    if (draft.audio_path) {
+      return {
+        id: draft.audio_anexo_id,
+        url: draft.audio_path,
+        name: draft.audio_path.split('/').pop() || 'audio_consulta.webm',
+        type: 'audio',
+        origem: 'audio_consulta',
+        uploadedAt: draft.created_at || new Date().toISOString(),
+      };
+    }
+    return null;
+  };
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
       {/* Coluna esquerda: Gravação + Anexos */}
-      <aside className="lg:col-span-4 space-y-5">
+      <aside data-tour="prontuario-gravacao-ia" className="lg:col-span-4 space-y-5">
         <RecordingControl
           disabled={!petId || isBusy}
           isRecording={ia.isRecording}
           duration={ia.recordingDuration}
+          recordingSizeBytes={ia.recordingSizeBytes}
           consentAccepted={consentAccepted}
           onConsentChange={setConsentAccepted}
           onStartRecording={handleStartRecording}
@@ -1361,7 +1759,7 @@ export function ProntuarioIaPanel({
           <CardHeader className="pb-3">
             <CardTitle className="text-xs font-bold uppercase tracking-wider flex items-center gap-2">
               <Paperclip className="h-4 w-4 text-primary" aria-hidden="true" />
-              Arquivos da consulta
+              Arquivos da consulta ({anexos.length})
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -1372,15 +1770,24 @@ export function ProntuarioIaPanel({
             />
             <AnexosList
               anexos={anexos}
+              drafts={drafts}
+              driveFolderUrl={driveFolderUrl}
+              syncingDrive={syncingDrive}
+              isBusy={isBusy}
               onOpenAnexo={handleOpenAnexo}
+              onResolveAudioUrl={(anexo) => getSignedUrl(anexo.url)}
+              onReprocessAnexo={(anexo) => void handleReprocessAnexo(anexo)}
+              onOpenDraft={(draft) => ia.openExistingDraft(draft)}
+              onRemoveAnexo={onRemoveAnexo}
+              onSyncGoogleDrive={recordId || ia.recordId ? onSyncGoogleDrive : undefined}
               onDeleteAudioTranscripts={onEliminateAudioTranscript}
             />
           </CardContent>
         </Card>
       </aside>
 
-      {/* Coluna direita: Status de processamento, Revisão do Rascunho ou Sucesso */}
-      <main className="lg:col-span-8">
+      {/* Coluna direita: Status de processamento, Revisão do Rascunho, Recuperação de Rascunhos ou Sucesso */}
+      <main data-tour="prontuario-revisao" className="lg:col-span-8 space-y-4">
         {ia.state.kind === 'uploading' ||
         ia.state.kind === 'processing' ||
         ia.state.kind === 'committing' ||
@@ -1421,18 +1828,149 @@ export function ProntuarioIaPanel({
             </CardContent>
           </Card>
         ) : (
-          <Card className="border-dashed border-border bg-muted/20 shadow-none">
-            <CardContent className="flex flex-col items-center justify-center py-16 text-center space-y-2">
-              <Mic className="h-10 w-10 text-muted-foreground/50" aria-hidden="true" />
-              <p className="text-sm font-semibold text-foreground">
-                Grave a consulta para a IA estruturar o rascunho do prontuário
-              </p>
-              <p className="text-xs text-muted-foreground max-w-lg">
-                Regra inviolável: somente o que for dito será preenchido. Campos não mencionados
-                permanecem ausentes (nunca inventados). Você revisa tudo antes de salvar.
-              </p>
-            </CardContent>
-          </Card>
+          <div className="space-y-4">
+            {/* Rascunhos salvos no banco prontos para revisar (recuperação automática após recarregar/trocar aba) */}
+            {readyDrafts.length > 0 ? (
+              <Card className="border-amber-500/40 bg-amber-500/5 shadow-sm">
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-xs font-bold uppercase tracking-wider flex items-center gap-2 text-amber-800 dark:text-amber-300">
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                    {readyDrafts.length} rascunho(s) da IA aguardando sua revisão
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-2.5">
+                  {readyDrafts.map((d) => {
+                    const anexo = findAnexoForDraft(d);
+                    return (
+                      <div
+                        key={d.id}
+                        className="rounded-md border border-amber-500/25 bg-card p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="space-y-1 min-w-0">
+                          <p className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                            <Clock className="h-3.5 w-3.5 text-amber-600 shrink-0" aria-hidden="true" />
+                            Processado em{' '}
+                            {d.updated_at ? new Date(d.updated_at).toLocaleString('pt-BR') : '—'}
+                          </p>
+                          {d.transcript ? (
+                            <p className="text-[11px] text-muted-foreground line-clamp-2">
+                              “{d.transcript}”
+                            </p>
+                          ) : null}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={() => ia.openExistingDraft(d)}
+                            className="gap-1.5 text-xs"
+                          >
+                            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                            Abrir e revisar
+                          </Button>
+                          {anexo ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => void handleReprocessAnexo(anexo)}
+                              className="gap-1 text-xs"
+                              title="Rodar a IA novamente sobre este mesmo áudio"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                              Reprocessar
+                            </Button>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </CardContent>
+              </Card>
+            ) : null}
+
+            {/* Rascunhos em processamento em segundo plano */}
+            {pendingDrafts.length > 0 ? (
+              <Card className="border-primary/35 bg-primary/5 shadow-sm">
+                <CardContent className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 text-xs">
+                    <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" aria-hidden="true" />
+                    <span>
+                      Há <strong>{pendingDrafts.length}</strong> áudio(s) sendo processado(s) em
+                      segundo plano para esta consulta.
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => ia.openExistingDraft(pendingDrafts[0])}
+                    className="text-xs shrink-0"
+                  >
+                    Acompanhar agora
+                  </Button>
+                </CardContent>
+              </Card>
+            ) : null}
+
+            {/* Rascunhos com erro anterior (permite reprocessar com 1 clique!) */}
+            {errorDrafts.length > 0 ? (
+              <Card className="border-destructive/35 bg-destructive/5 shadow-sm">
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-xs font-bold uppercase tracking-wider flex items-center gap-2 text-destructive">
+                    <AlertCircle className="h-4 w-4" aria-hidden="true" />
+                    Áudio(s) com falha no processamento anterior ({errorDrafts.length})
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-2.5">
+                  {errorDrafts.map((d) => {
+                    const anexo = findAnexoForDraft(d);
+                    return (
+                      <div
+                        key={d.id}
+                        className="rounded-md border border-destructive/25 bg-card p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="space-y-0.5 min-w-0">
+                          <p className="text-xs font-semibold text-destructive">
+                            {d.error_message || 'Erro no processamento anterior.'}
+                          </p>
+                          <p className="text-[11px] text-muted-foreground">
+                            Tentativa em{' '}
+                            {d.updated_at ? new Date(d.updated_at).toLocaleString('pt-BR') : '—'}
+                            {anexo ? ` · Arquivo: ${anexo.name}` : ' · Áudio já removido'}
+                          </p>
+                        </div>
+                        {anexo ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={() => void handleReprocessAnexo(anexo)}
+                            className="gap-1.5 text-xs shrink-0"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                            Processar novamente
+                          </Button>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </CardContent>
+              </Card>
+            ) : null}
+
+            <Card className="border-dashed border-border bg-muted/20 shadow-none">
+              <CardContent className="flex flex-col items-center justify-center py-12 text-center space-y-2">
+                <Mic className="h-10 w-10 text-muted-foreground/50" aria-hidden="true" />
+                <p className="text-sm font-semibold text-foreground">
+                  Grave a consulta ou envie um áudio para a IA estruturar o prontuário
+                </p>
+                <p className="text-xs text-muted-foreground max-w-lg">
+                  Regra inviolável: somente o que for dito será preenchido. Campos não mencionados
+                  permanecem ausentes (nunca inventados). Você revisa e edita tudo antes de salvar.
+                </p>
+              </CardContent>
+            </Card>
+          </div>
         )}
       </main>
     </div>

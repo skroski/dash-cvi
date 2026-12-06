@@ -1,6 +1,6 @@
 // Teste em banco PostgreSQL (PGlite) da migration do Receituário Inteligente com IA:
 //   PGLITE_PATH=/tmp/pglite/node_modules/@electric-sql/pglite/dist/index.js \
-//     node --experimental-strip-types supabase/tests/clinica/receituario-pglite.mjs
+//     node --experimental-strip-types assets/testes/receituario-pglite.mjs
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,7 +10,18 @@ import { fileURLToPath } from 'node:url';
 const { PGlite } = await import(process.env.PGLITE_PATH ?? '@electric-sql/pglite');
 
 const aqui = path.dirname(fileURLToPath(import.meta.url));
-const MIGRACOES_DIR = path.resolve(aqui, '../../migrations');
+const MIGRACOES_DIR =
+  process.env.RECEITUARIO_MIGRACOES_DIR ??
+  (fs.existsSync(path.resolve(aqui, '../../migrations'))
+    ? path.resolve(aqui, '../../migrations')
+    : path.resolve(aqui, '../banco'));
+
+const encontrarSql = (chave, fallback) =>
+  fs.readdirSync(MIGRACOES_DIR).find((f) => f.includes(chave) && f.endsWith('.sql')) ?? fallback;
+
+const SQL_FILE = process.env.RECEITUARIO_SQL_FILE ?? encontrarSql('receituario_inteligente_ia', '02_receituario_inteligente_ia.sql');
+const SQL_ENVIOS = encontrarSql('receituario_envios_whatsapp', '03_receituario_envios_whatsapp.sql');
+const SQL_CORRECAO_BULARIO = encontrarSql('corrigir_bulario_especies_contraindicadas', '04_corrigir_bulario_especies_contraindicadas.sql');
 const ler = (arquivo) => fs.readFileSync(path.join(MIGRACOES_DIR, arquivo), 'utf8');
 
 const ADMIN = '11111111-1111-1111-1111-111111111111';
@@ -85,7 +96,7 @@ await db.exec(`
   create policy "equipe le vets" on public.fila_veterinarios for select to authenticated using (not public.fila_sou_totem());
 `);
 
-await db.exec(ler('20261031120000_receituario_inteligente_ia.sql'));
+await db.exec(ler(SQL_FILE));
 
 const q = async (sql, params) => (await db.query(sql, params)).rows;
 const one = async (sql, params) => (await q(sql, params))[0];
@@ -114,7 +125,7 @@ async function caso(nome, fn) {
 console.log('Receituário Inteligente com IA (PGlite)');
 
 await caso('migration é idempotente e carrega seeds determinísticos do bulário e protocolos', async () => {
-  await db.exec(ler('20261031120000_receituario_inteligente_ia.sql'));
+  await db.exec(ler(SQL_FILE));
   const nBulario = (await como(VET, () => one('select count(*)::int n from public.receituario_bulario'))).n;
   const nProt = (await como(VET, () => one('select count(*)::int n from public.receituario_protocolos'))).n;
   nodeAssert.ok(nBulario >= 15, `Bulário esperado >= 15 itens, veio ${nBulario}`);
@@ -225,6 +236,35 @@ await caso('papel totem e usuários anônimos não leem nem gravam nas tabelas d
     }
     nodeAssert.equal(bloqueou, true, 'Anon não tem SELECT direto em receituario_prescricoes');
   }, 'anon');
+});
+
+await caso('registro de envios por WhatsApp: idempotente, só inclusão, sem totem/anon', async () => {
+  await db.exec(ler(SQL_ENVIOS));
+  await db.exec(ler(SQL_ENVIOS));
+  if (fs.existsSync(path.join(MIGRACOES_DIR, SQL_CORRECAO_BULARIO))) {
+    await db.exec(ler(SQL_CORRECAO_BULARIO));
+  }
+  const { id } = await one(`select id from public.receituario_prescricoes where codigo_verificacao = 'RX-2026-TEST99'`);
+  const inserir = (extra = '', valor = '') =>
+    one(
+      `insert into public.receituario_envios_whatsapp (prescricao_id, numero, status${extra}) values ($1, '5541999990000', 'enviado'${valor}) returning *`,
+      [id]
+    );
+  const bloqueado = (fn) => nodeAssert.rejects(fn);
+
+  const envio = await como(VET, () => inserir());
+  nodeAssert.equal(envio.enviado_por, VET);
+  nodeAssert.equal((await como(ADMIN, () => q('select * from public.receituario_envios_whatsapp'))).length, 1);
+  await como(VET, async () => {
+    await bloqueado(() => inserir(', enviado_por', `, '${ADMIN}'`));
+    await bloqueado(() => q(`update public.receituario_envios_whatsapp set status = 'falhou'`));
+    await bloqueado(() => q('delete from public.receituario_envios_whatsapp'));
+  });
+  await como(TOTEM, async () => {
+    nodeAssert.equal((await q('select * from public.receituario_envios_whatsapp')).length, 0);
+    await bloqueado(() => inserir());
+  });
+  await como('', () => bloqueado(() => q('select * from public.receituario_envios_whatsapp')), 'anon');
 });
 
 console.log(`\n${ok} ok, ${falhas} falha(s)`);
