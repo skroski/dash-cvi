@@ -20,6 +20,7 @@ import { toast } from 'sonner';
 import { useAtendentes } from '@/hooks/useAtendentes';
 import { useAtendenteAtivo } from '@/context/AtendenteAtivoContext';
 import { buildChatId, sendMedia, sendText } from '@/services/uazapi';
+import { enviarMensagemWebhook } from '@/services/painelWebhook';
 import { extrairMessageId, registrarMidiaEnviada, TipoMidia } from '@/services/conversaMidias';
 import { FileText, Loader2, Maximize2, Megaphone, Minimize2, MessageSquareQuote, Mic, Paperclip, Send, Square, Trash2, UploadCloud } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -479,7 +480,10 @@ const MessageInput = ({ selectedChat, selectedConversation, onNewMessage }: Mess
           filename: fileName,
         });
       } else {
-        providerResponse = await sendText(selectedConversation.phone, finalMessage);
+        // Conversas individuais saem pelo webhook do n8n; grupos seguem direto pela Uazapi
+        providerResponse = isGroup
+          ? await sendText(selectedConversation.phone, finalMessage)
+          : await enviarMensagemWebhook(selectedConversation.phone, finalMessage);
       }
 
       // Arquiva o anexo no Supabase (bytes no Storage + linha no catálogo).

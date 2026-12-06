@@ -10,6 +10,7 @@ import { useChatMessages } from '@/hooks/useChatMessages';
 import { useUazapiGroups } from '@/hooks/useUazapiGroups';
 import PauseDurationDialog from '@/components/PauseDurationDialog';
 import { useRedisPauseStatus } from '@/hooks/useRedisPauseStatus';
+import { ativarBotWebhook, pausarBotWebhook } from '@/services/painelWebhook';
 import { usePendencias } from '@/hooks/usePendencias';
 import { useTags } from '@/hooks/useTags';
 import {
@@ -470,11 +471,14 @@ const ChatsDashboard = () => {
     try {
       setIsLoading(prev => ({ ...prev, [`pause-${selectedPhoneNumber}`]: true }));
       
+      const durationSeconds = duration ? duration * 60 * 60 : null;
+      // Ação do painel pelo webhook do n8n; o estado no Supabase (badge e worker) é mantido em seguida
+      await pausarBotWebhook(selectedPhoneNumber, durationSeconds);
       const { data, error } = await supabase.functions.invoke('atendimento-controle', {
         body: {
           action: 'pausar',
           sessionId: selectedPhoneNumber,
-          durationSeconds: duration ? duration * 60 * 60 : null,
+          durationSeconds,
         },
       });
       if (error || data?.error) {
@@ -528,6 +532,7 @@ const ChatsDashboard = () => {
     try {
       setIsLoading(prev => ({ ...prev, [`start-${phoneNumber}`]: true }));
       
+      await ativarBotWebhook(phoneNumber);
       const { data, error } = await supabase.functions.invoke('atendimento-controle', {
         body: { action: 'retomar', sessionId: phoneNumber },
       });
