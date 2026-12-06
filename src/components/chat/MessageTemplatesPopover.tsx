@@ -126,6 +126,9 @@ export const MessageTemplatesPopover: React.FC<MessageTemplatesPopoverProps> = (
           side="top"
           align="start"
           sideOffset={8}
+          // O foco continua no campo de mensagem: o usuário segue digitando o /atalho
+          onOpenAutoFocus={(e) => e.preventDefault()}
+          onCloseAutoFocus={(e) => e.preventDefault()}
           className="w-[92vw] max-w-[500px] p-0 shadow-xl border border-border/80 bg-popover/95 backdrop-blur-md rounded-xl"
         >
           <Command defaultValue={searchQuery} className="rounded-xl">

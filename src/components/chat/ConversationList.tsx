@@ -460,22 +460,22 @@ const ConversationList = ({
           </div>
         )}
 
+        {/* Badge de pausa do bot: visível também em conversas fechadas/arquivadas */}
+        {!conversation.isGroup && pauseInfo && (
+          <div className="mt-2 flex items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1.5">
+            <Clock className="h-3.5 w-3.5 shrink-0 animate-pulse text-destructive" aria-hidden="true" />
+            <span className="text-xs font-medium text-destructive">
+              Bot pausado
+            </span>
+            <span className="ml-auto font-mono text-xs text-destructive">
+              {pauseInfo.ttl < 0 ? 'sem prazo' : `expira em ${formatTtlDuration(pauseInfo.ttl)}`}
+            </span>
+          </div>
+        )}
+
         {/* Controles do bot: só fazem sentido em conversas individuais abertas */}
         {!conversation.isGroup && !isRetraivel && (
           <>
-            {/* Badge de pausa do bot: prazo de expiração sempre visível */}
-            {pauseInfo && (
-              <div className="mt-2 flex items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1.5">
-                <Clock className="h-3.5 w-3.5 shrink-0 animate-pulse text-destructive" aria-hidden="true" />
-                <span className="text-xs font-medium text-destructive">
-                  Bot pausado
-                </span>
-                <span className="ml-auto font-mono text-xs text-destructive">
-                  {pauseInfo.ttl < 0 ? 'sem prazo' : `expira em ${formatTtlDuration(pauseInfo.ttl)}`}
-                </span>
-              </div>
-            )}
-
             <div className="mt-2 flex items-center gap-2">
               <Button
                 size="sm"

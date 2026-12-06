@@ -21,7 +21,8 @@ import { useAtendentes } from '@/hooks/useAtendentes';
 import { useAtendenteAtivo } from '@/context/AtendenteAtivoContext';
 import { buildChatId, sendMedia, sendText } from '@/services/uazapi';
 import { extrairMessageId, registrarMidiaEnviada, TipoMidia } from '@/services/conversaMidias';
-import { FileText, Loader2, Megaphone, MessageSquareQuote, Mic, Paperclip, Send, Square, Trash2, UploadCloud } from 'lucide-react';
+import { FileText, Loader2, Maximize2, Megaphone, Minimize2, MessageSquareQuote, Mic, Paperclip, Send, Square, Trash2, UploadCloud } from 'lucide-react';
+import { cn } from '@/lib/utils';
 
 interface MessageInputProps {
   selectedChat: string | null;
@@ -102,7 +103,12 @@ const MessageInput = ({ selectedChat, selectedConversation, onNewMessage }: Mess
   // Message templates (Slash commands / Modelos) states
   const [isTemplatesOpen, setIsTemplatesOpen] = useState(false);
   const [slashQuery, setSlashQuery] = useState('');
-  const textInputRef = useRef<HTMLInputElement>(null);
+  const textInputRef = useRef<HTMLTextAreaElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  // Composer: foco, modo ampliado e select de atendente aberto (portal)
+  const [isFocused, setIsFocused] = useState(false);
+  const [isExpanded, setIsExpanded] = useState(false);
+  const [isSelectOpen, setIsSelectOpen] = useState(false);
 
   const processFile = (file: File) => {
     // Max 15MB limit
@@ -254,7 +260,7 @@ const MessageInput = ({ selectedChat, selectedConversation, onNewMessage }: Mess
     }
   };
 
-  const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value;
     setNewMessage(val);
 
@@ -518,6 +524,7 @@ const MessageInput = ({ selectedChat, selectedConversation, onNewMessage }: Mess
       }
 
       setNewMessage('');
+      setIsExpanded(false);
       cancelSelectedMedia();
 
       if (isGroup) {
@@ -535,9 +542,25 @@ const MessageInput = ({ selectedChat, selectedConversation, onNewMessage }: Mess
     }
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Escape' && isTemplatesOpen) {
-      setIsTemplatesOpen(false);
+  // Enter envia; Shift+Enter quebra linha; Ctrl/Cmd+Shift+E alterna modo ampliado;
+  // Esc fecha modelos, depois reduz o modo ampliado, depois tira o foco.
+  // Também é usado pelo campo de nome do anexo (Input), por isso aceita os dois tipos.
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
+      e.preventDefault();
+      setIsExpanded((prev) => !prev);
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (isTemplatesOpen) {
+        setIsTemplatesOpen(false);
+        return;
+      }
+      if (isExpanded) {
+        setIsExpanded(false);
+        return;
+      }
+      textInputRef.current?.blur();
       return;
     }
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -548,6 +571,54 @@ const MessageInput = ({ selectedChat, selectedConversation, onNewMessage }: Mess
       sendMessage();
     }
   };
+
+  // Só retrai ao sair do composer quando nada dele está aberto (modelos, select, modo ampliado)
+  const handleBlur = (e: React.FocusEvent<HTMLTextAreaElement>) => {
+    if (
+      containerRef.current?.contains(e.relatedTarget as Node) ||
+      isTemplatesOpen ||
+      isSelectOpen ||
+      isExpanded
+    ) {
+      return;
+    }
+    setIsFocused(false);
+  };
+
+  const toggleExpanded = () => {
+    setIsExpanded((prev) => !prev);
+    setTimeout(() => textInputRef.current?.focus(), 0);
+  };
+
+  // Altura do campo em 4 estados: vazio em repouso (1 linha), rascunho em repouso (até 2 linhas),
+  // foco (~3 linhas, cresce até 200px) e modo ampliado (220px até 50vh, máx. 440px)
+  useEffect(() => {
+    const textarea = textInputRef.current;
+    if (!textarea) return;
+
+    if (isExpanded) {
+      textarea.style.height = 'auto';
+      const maxHeight = Math.min(Math.round(window.innerHeight * 0.5), 440);
+      textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight, 220), maxHeight)}px`;
+      return;
+    }
+    if (!isFocused) {
+      if (!newMessage.trim()) {
+        textarea.style.height = '38px';
+        return;
+      }
+      textarea.style.height = 'auto';
+      textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight, 38), 60)}px`;
+      return;
+    }
+    textarea.style.height = 'auto';
+    textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight, 76), 200)}px`;
+  }, [newMessage, isFocused, isExpanded]);
+
+  // Ao trocar de conversa, recolhe o modo ampliado
+  useEffect(() => {
+    setIsExpanded(false);
+  }, [selectedChat]);
 
   // Mídia pendente tem botão de envio próprio no box de pré-visualização;
   const hasPendingMedia = !!selectedFile || !!audioBlob;
@@ -709,154 +780,225 @@ const MessageInput = ({ selectedChat, selectedConversation, onNewMessage }: Mess
           </div>
         )}
 
-        {/* Input Controls */}
-        <div className="flex items-center gap-2">
-          {/* Attendant Selector */}
-          <Select value={selectedAtendente} onValueChange={handleAtendenteChange}>
-            <SelectTrigger className="w-32 h-10 shrink-0">
-              <SelectValue placeholder="Atendente" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="none">Nenhum</SelectItem>
-              {atendentesAtivos.map((atendente) => (
-                <SelectItem key={atendente.id} value={atendente.nome}>{atendente.nome}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-
-          {/* Message Templates Popover */}
-          <MessageTemplatesPopover
-            open={isTemplatesOpen}
-            onOpenChange={setIsTemplatesOpen}
-            onSelectTemplate={handleSelectTemplateText}
-            searchQuery={slashQuery}
-            conversation={selectedConversation}
-          />
-
-          {/* Message Templates Button */}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                type="button"
-                size="icon"
-                variant="outline"
-                aria-label="Modelos de mensagens (/)"
-                disabled={!selectedConversation || isRecording || isSending}
-                onClick={() => setIsTemplatesOpen((prev) => !prev)}
-                className="flex-shrink-0 hover:border-primary hover:text-primary relative"
-              >
-                <MessageSquareQuote size={18} />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="top">
-              <p className="font-semibold">Modelos de mensagens</p>
-              <p className="text-xs text-muted-foreground">Digite / no teclado ou clique para abrir</p>
-            </TooltipContent>
-          </Tooltip>
-
-          {/* Attachment Button */}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                type="button"
-                size="icon"
-                variant="outline"
-                aria-label="Anexar imagem ou PDF"
-                disabled={!selectedConversation || isRecording || isSending}
-                onClick={triggerFileInput}
-                className="flex-shrink-0 hover:border-primary hover:text-primary"
-              >
-                <Paperclip size={18} />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="top">
-              <p className="font-semibold">Anexar mídia</p>
-              <p className="text-xs text-muted-foreground">Imagem, PDF (ou cole Ctrl+V / arraste)</p>
-            </TooltipContent>
-          </Tooltip>
-
-          {/* Voice Message Recorder Button */}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              {isRecording ? (
-                <Button
-                  type="button"
-                  size="icon"
-                  aria-label="Parar gravação"
-                  onClick={stopRecording}
-                  className="flex-shrink-0 animate-pulse bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                >
-                  <Square size={18} />
-                </Button>
-              ) : (
-                <Button
-                  type="button"
-                  size="icon"
-                  variant="outline"
-                  aria-label="Gravar mensagem de voz"
-                  disabled={!selectedConversation || !!selectedFile || isSending}
-                  onClick={startRecording}
-                  className="flex-shrink-0 hover:border-destructive hover:text-destructive"
-                >
-                  <Mic size={18} />
-                </Button>
-              )}
-            </TooltipTrigger>
-            <TooltipContent side="top">
-              <p className="font-semibold">{isRecording ? 'Parar gravação' : 'Gravar áudio'}</p>
-              <p className="text-xs text-muted-foreground">Enviar como mensagem de voz</p>
-            </TooltipContent>
-          </Tooltip>
-
-          {/* Input field */}
+        {/* Composer: campo ocupa a largura toda; ações ficam na barra inferior */}
+        <div
+          ref={containerRef}
+          className={cn(
+            'flex flex-col rounded-xl border border-input bg-background shadow-sm transition-[border-color,box-shadow] duration-150',
+            (isFocused || isExpanded) && 'border-ring/70 ring-2 ring-ring/20'
+          )}
+        >
           {isRecording ? (
-            <div className="flex flex-1 animate-pulse items-center gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm font-medium text-destructive" role="status">
+            <div
+              className="flex animate-pulse items-center gap-2 px-3 pt-2.5 pb-1 text-sm font-medium text-destructive"
+              role="status"
+            >
               <span className="inline-block h-2.5 w-2.5 rounded-full bg-destructive" aria-hidden="true" />
               <span>Gravando áudio: {formatRecordingTime(recordingTime)}</span>
             </div>
           ) : (
-            <Input
+            <textarea
               ref={textInputRef}
+              rows={1}
               placeholder={
-                selectedFile
-                  ? 'Adicione uma legenda (opcional)...'
-                  : audioBlob
-                  ? 'Legenda não disponível para áudios'
-                  : 'Digite uma mensagem (ou / para modelos)'
+                isExpanded
+                  ? 'Modo ampliado — revise sua mensagem (Esc reduz, Enter envia)'
+                  : selectedFile
+                    ? 'Adicione uma legenda (opcional)...'
+                    : audioBlob
+                      ? 'Legenda não disponível para áudios'
+                      : isFocused
+                        ? 'Digite uma mensagem... (Enter envia, Shift+Enter quebra linha)'
+                        : 'Digite uma mensagem (ou / para modelos)'
               }
-              className="flex-1"
+              className={cn(
+                'w-full resize-none border-0 bg-transparent px-3 pt-2.5 pb-1 text-sm leading-relaxed text-foreground',
+                'placeholder:text-muted-foreground focus-visible:outline-none',
+                'disabled:cursor-not-allowed disabled:opacity-50',
+                'transition-[height] duration-150 ease-out overflow-y-auto'
+              )}
               value={newMessage}
               onChange={handleInputChange}
               onKeyDown={handleKeyDown}
+              onFocus={() => setIsFocused(true)}
+              onBlur={handleBlur}
               onPaste={(e) => handlePasteEvent(e.clipboardData, e)}
               disabled={isSending || (!!audioBlob && !selectedFile)}
             />
           )}
 
-          {/* Send CVI Button */}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                type="button"
-                size="icon"
-                aria-label={isGroup ? "Enviar texto para o grupo" : "Enviar mensagem"}
-                className="flex-shrink-0 bg-primary text-primary-foreground hover:bg-primary/90"
-                disabled={
-                  isSending ||
-                  isRecording ||
-                  hasPendingMedia ||
-                  !newMessage.trim() ||
-                  !selectedConversation
-                }
-                onClick={() => sendMessage()}
+          {/* Barra de ferramentas: à esquerda, ações e seletor; à direita, dica, ampliar e enviar */}
+          <div className="flex items-center justify-between gap-2 px-2 pb-2 pt-1">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <Select
+                value={selectedAtendente}
+                onValueChange={handleAtendenteChange}
+                onOpenChange={setIsSelectOpen}
               >
-                <Send size={18} />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="top">
-              <p className="font-semibold">{isGroup ? 'Enviar texto para o grupo' : 'Enviar mensagem'}</p>
-            </TooltipContent>
-          </Tooltip>
+                <SelectTrigger className="h-8 w-32 shrink-0 text-xs">
+                  <SelectValue placeholder="Atendente" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">Nenhum</SelectItem>
+                  {atendentesAtivos.map((atendente) => (
+                    <SelectItem key={atendente.id} value={atendente.nome}>{atendente.nome}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+
+              {/* Message Templates Popover */}
+              <MessageTemplatesPopover
+                open={isTemplatesOpen}
+                onOpenChange={setIsTemplatesOpen}
+                onSelectTemplate={handleSelectTemplateText}
+                searchQuery={slashQuery}
+                conversation={selectedConversation}
+              />
+
+              {/* Message Templates Button */}
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    aria-label="Modelos de mensagens (/)"
+                    disabled={!selectedConversation || isRecording || isSending}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setIsTemplatesOpen((prev) => !prev)}
+                    className="h-8 w-8 shrink-0 rounded-lg text-muted-foreground hover:bg-muted hover:text-primary"
+                  >
+                    <MessageSquareQuote size={16} />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  <p className="font-semibold">Modelos de mensagens</p>
+                  <p className="text-xs text-muted-foreground">Digite / no teclado ou clique para abrir</p>
+                </TooltipContent>
+              </Tooltip>
+
+              {/* Attachment Button */}
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    aria-label="Anexar imagem ou PDF"
+                    disabled={!selectedConversation || isRecording || isSending}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={triggerFileInput}
+                    className="h-8 w-8 shrink-0 rounded-lg text-muted-foreground hover:bg-muted hover:text-primary"
+                  >
+                    <Paperclip size={16} />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  <p className="font-semibold">Anexar mídia</p>
+                  <p className="text-xs text-muted-foreground">Imagem, PDF (ou cole Ctrl+V / arraste)</p>
+                </TooltipContent>
+              </Tooltip>
+
+              {/* Voice Message Recorder Button */}
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  {isRecording ? (
+                    <Button
+                      type="button"
+                      size="icon"
+                      aria-label="Parar gravação"
+                      onClick={stopRecording}
+                      className="h-8 w-8 shrink-0 animate-pulse rounded-lg bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                    >
+                      <Square size={16} />
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      aria-label="Gravar mensagem de voz"
+                      disabled={!selectedConversation || !!selectedFile || isSending}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={startRecording}
+                      className="h-8 w-8 shrink-0 rounded-lg text-muted-foreground hover:bg-muted hover:text-destructive"
+                    >
+                      <Mic size={16} />
+                    </Button>
+                  )}
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  <p className="font-semibold">{isRecording ? 'Parar gravação' : 'Gravar áudio'}</p>
+                  <p className="text-xs text-muted-foreground">Enviar como mensagem de voz</p>
+                </TooltipContent>
+              </Tooltip>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              {(isExpanded || newMessage.length >= 120) && (
+                <span className="hidden text-[11px] tabular-nums text-muted-foreground sm:inline">
+                  {newMessage.length} car.
+                </span>
+              )}
+              {isFocused && !isExpanded && newMessage.length < 120 && !isRecording && (
+                <span className="hidden text-[11px] text-muted-foreground/75 lg:inline">
+                  Enter envia · Shift+Enter linha
+                </span>
+              )}
+
+              {!isRecording && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      aria-label={isExpanded ? 'Reduzir editor de mensagem' : 'Ampliar editor de mensagem'}
+                      aria-pressed={isExpanded}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={toggleExpanded}
+                      className={cn(
+                        'h-8 w-8 shrink-0 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground',
+                        isExpanded && 'bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary'
+                      )}
+                    >
+                      {isExpanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="top">
+                    <p className="font-semibold">{isExpanded ? 'Reduzir' : 'Ampliar'}</p>
+                    <p className="text-xs text-muted-foreground">Ctrl/Cmd + Shift + E</p>
+                  </TooltipContent>
+                </Tooltip>
+              )}
+
+              {/* Send CVI Button */}
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    size="icon"
+                    aria-label={isGroup ? "Enviar texto para o grupo" : "Enviar mensagem"}
+                    className="h-8 w-8 shrink-0 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90"
+                    disabled={
+                      isSending ||
+                      isRecording ||
+                      hasPendingMedia ||
+                      !newMessage.trim() ||
+                      !selectedConversation
+                    }
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => sendMessage()}
+                  >
+                    <Send size={16} />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  <p className="font-semibold">{isGroup ? 'Enviar texto para o grupo' : 'Enviar mensagem'}</p>
+                </TooltipContent>
+              </Tooltip>
+            </div>
+          </div>
         </div>
       </div>
     </TooltipProvider>

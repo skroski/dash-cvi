@@ -10,22 +10,20 @@ export type PauseStatusMap = Map<string, PauseInfo>;
 
 const POLL_INTERVAL_MS = 30_000; // 30 seconds
 
-let controleFunctionDisponivel = true;
-
 export function useRedisPauseStatus(): PauseStatusMap {
   const [statusMap, setStatusMap] = useState<PauseStatusMap>(new Map());
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const fetchStatus = useCallback(async () => {
-    if (!controleFunctionDisponivel) return;
     try {
       const { data, error } = await supabase.functions.invoke('atendimento-controle', {
         body: { action: 'listar' },
       });
+      // Falha pontual: mantém o último mapa e tenta de novo no próximo ciclo do polling.
+      // Não desliga a consulta, senão o badge some até recarregar a página.
       if (error || data?.error || !Array.isArray(data?.pauses)) {
-        controleFunctionDisponivel = false;
         if (import.meta.env.DEV) {
-          console.warn('[useRedisPauseStatus] pause query unavailable:', error?.message || data?.error);
+          console.warn('[useRedisPauseStatus] pause query failed, will retry:', error?.message || data?.error);
         }
         return;
       }
